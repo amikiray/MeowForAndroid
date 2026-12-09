@@ -3,7 +3,7 @@
     <data>
         <variable
             name="provider"
-            type="com.github.kr328.clash.design.model.ProfileProvider" />
+            type="io.github.meow.android.design.model.ProfileProvider" />
     </data>
 
     <LinearLayout
