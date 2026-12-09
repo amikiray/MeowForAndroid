@@ -81,7 +81,7 @@
     <string name="install_time">安装时间</string>
     <string name="clash_for_android">Meow for Android</string>
     <string name="feedback">反馈</string>
-    <string name="github_issues">Github Issues</string>
+    <string name="github_issues">GitHub Issues</string>
     <string name="tips_properties"><![CDATA[仅接受 <strong>Clash / Meow 配置文件</strong>(包含<strong>代理</strong>/<strong>规则</strong>)]]></string>
     <string name="loading">载入中</string>
     <string name="tips_help"><![CDATA[Meow for Android 是一个<strong>免费软件</strong>并且我们<strong>不</strong>为其提供任何服务, <strong>请务必不要反馈非应用自身引起的问题</strong>]]></string>
@@ -199,7 +199,7 @@
     <string name="application_crashed">应用崩溃</string>
     <string name="application_broken_tips">应用缺少必要的运行组件，这通常由于下载不完整的 apk 导致。</string>
     <string name="reinstall">重新安装</string>
-    <string name="github_releases">Github Releases</string>
+    <string name="github_releases">GitHub Releases</string>
     <string name="unable_to_start_vpn">无法启动 VPN 组件</string>
     <string name="request_donate_tips">如果您觉得本应用对您有帮助欢迎在 [帮助] 中给予开发者一点捐赠</string>
     <string name="request_donate">捐赠</string>
@@ -217,4 +217,6 @@
     <string name="allow_bypass">允许应用绕过</string>
     <string name="allow_bypass_summary">允许其他应用绕过 VPN</string>
     <string name="sniff_tls_sni">嗅探 TLS 的 SNI</string>
+    <string name="about_core">内核：meow-rs (Rust)</string>
+    <string name="about_summary">基于 ClashForAndroid 与 meow-rs Rust 内核构建的 Android 代理客户端，以 GPLv3 协议开源。</string>
 </resources>

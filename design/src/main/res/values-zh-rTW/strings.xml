@@ -217,4 +217,6 @@
     <string name="allow_bypass">允許應用程式繞過</string>
     <string name="allow_bypass_summary">允許其他程式繞過 VPN</string>
     <string name="sniff_tls_sni">嗅探 TLS 的 SNI</string>
+    <string name="about_core">核心：meow-rs (Rust)</string>
+    <string name="about_summary">基於 ClashForAndroid 與 meow-rs Rust 核心建構的 Android 代理用戶端，以 GPLv3 授權條款開源。</string>
 </resources>

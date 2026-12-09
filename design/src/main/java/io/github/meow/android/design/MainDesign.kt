@@ -1,8 +1,9 @@
 package io.github.meow.android.design
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.view.View
-import androidx.appcompat.app.AlertDialog
 import io.github.meow.android.core.model.TunnelState
 import io.github.meow.android.core.util.trafficTotal
 import io.github.meow.android.design.databinding.DesignAboutBinding
@@ -73,8 +74,17 @@ class MainDesign(context: Context) : Design<MainDesign.Request>(context) {
                 this.versionName = versionName
             }
 
-            AlertDialog.Builder(context)
+            MaterialAlertDialogBuilder(context)
                 .setView(binding.root)
+                .setNeutralButton(R.string.github) { _, _ ->
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW)
+                                .setData(Uri.parse(context.getString(R.string.github_url)))
+                        )
+                    }
+                }
+                .setPositiveButton(R.string.ok) { _, _ -> }
                 .show()
         }
     }
