@@ -59,5 +59,8 @@ google-services.json
 # logs
 *.log
 
+# Rust bridge build output
+/core/src/main/rust/bridge/target/
+
 # MacOS
 .DS_Store

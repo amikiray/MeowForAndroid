@@ -9,14 +9,13 @@ buildscript {
     repositories {
         mavenCentral()
         google()
-        maven("https://maven.kr328.app/releases")
+        maven("https://raw.githubusercontent.com/MetaCubeX/maven-backup/main/releases")
     }
     dependencies {
         classpath(libs.build.android)
         classpath(libs.build.kotlin.common)
         classpath(libs.build.kotlin.serialization)
         classpath(libs.build.ksp)
-        classpath(libs.build.golang)
     }
 }
 
@@ -24,7 +23,7 @@ subprojects {
     repositories {
         mavenCentral()
         google()
-        maven("https://maven.kr328.app/releases")
+        maven("https://raw.githubusercontent.com/MetaCubeX/maven-backup/main/releases")
     }
 
     val isApp = name == "app"
@@ -34,32 +33,24 @@ subprojects {
     extensions.configure<BaseExtension> {
         defaultConfig {
             if (isApp) {
-                applicationId = "com.github.kr328.clash"
+                applicationId = "io.github.meow.android"
             }
 
             minSdk = 21
-            targetSdk = 31
+            targetSdk = 34
 
-            versionName = "2.5.12"
+            versionName = "2.5.12-alpha"
             versionCode = 205012
 
             resValue("string", "release_name", "v$versionName")
             resValue("integer", "release_code", "$versionCode")
 
-            externalNativeBuild {
-                cmake {
-                    abiFilters("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
-                }
-            }
-
             if (!isApp) {
                 consumerProguardFiles("consumer-rules.pro")
             } else {
-                setProperty("archivesBaseName", "cfa-$versionName")
+                setProperty("archivesBaseName", "meow-$versionName")
             }
         }
-
-        ndkVersion = "23.0.7599858"
 
         compileSdkVersion(defaultConfig.targetSdk!!)
 
@@ -77,13 +68,8 @@ subprojects {
             create("foss") {
                 isDefault = true
                 dimension = flavorDimensionList[0]
-                versionNameSuffix = ".foss"
 
                 buildConfigField("boolean", "PREMIUM", "Boolean.parseBoolean(\"false\")")
-
-                if (isApp) {
-                    applicationIdSuffix = ".foss"
-                }
             }
             create("premium") {
                 dimension = flavorDimensionList[0]
@@ -131,8 +117,8 @@ subprojects {
         }
 
         variantFilter {
-            ignore = name.startsWith("premium") && !project(":core")
-                .file("src/premium/golang/clash/go.mod").exists()
+            // meow-rs provides all features (including rule-providers) in the single foss flavor.
+            ignore = name.startsWith("premium")
         }
 
         if (isApp) {
@@ -141,6 +127,8 @@ subprojects {
             splits {
                 abi {
                     isEnable = true
+                    reset()
+                    include("arm64-v8a", "x86_64")
                     isUniversalApk = true
                 }
             }

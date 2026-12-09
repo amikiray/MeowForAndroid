@@ -1,9 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
-    package="com.github.kr328.clash.service">
+    package="io.github.meow.android.service">
 
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission
@@ -14,17 +15,26 @@
         <service
             android:name=".ClashService"
             android:exported="false"
+            android:foregroundServiceType="specialUse"
             android:label="@string/clash_for_android"
-            android:process=":background" />
+            android:process=":background">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local proxy engine service" />
+        </service>
         <service
             android:name=".TunService"
             android:exported="false"
+            android:foregroundServiceType="specialUse"
             android:label="@string/clash_for_android"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:process=":background">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="VPN proxy tunnel service" />
         </service>
         <service
             android:name=".RemoteService"
@@ -33,7 +43,12 @@
         <service
             android:name=".ProfileWorker"
             android:exported="false"
-            android:process=":background" />
+            android:foregroundServiceType="specialUse"
+            android:process=":background">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Background profile subscription update" />
+        </service>
 
         <provider
             android:name=".FilesProvider"
@@ -70,7 +85,7 @@
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
             <intent-filter>
-                <action android:name="{applicationId}.intent.action.PROFILE_REQUEST_UPDATE" />
+                <action android:name="${applicationId}.intent.action.PROFILE_REQUEST_UPDATE" />
                 <data android:scheme="uuid" />
             </intent-filter>
         </receiver>

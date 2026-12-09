@@ -1,0 +1,87 @@
+[package]
+name = "meow-bridge"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "bridge"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
+opt-level = "z"
+
+[profile.release.package.smoltcp]
+opt-level = 3
+
+[profile.release.package.quiche]
+opt-level = 3
+
+[profile.release.package.shadowsocks]
+opt-level = 3
+
+[dependencies]
+# meow-rs kernel crates (pinned to audited v0.30.0 main commit).
+# Deliberately excludes meow-api (Axum/web UI), logbook/traffic-ledger (SQLite),
+# and server-side inbound listeners to minimize .so size and RSS on Android.
+meow-common = { git = "https://github.com/meow-rs/meow-rs.git", rev = "bfc7b60965c03743058fe839cd4956f8b4dbbf79" }
+meow-config = { git = "https://github.com/meow-rs/meow-rs.git", rev = "bfc7b60965c03743058fe839cd4956f8b4dbbf79", default-features = false, features = [
+    "ss", "ss-obfs", "ss-v2ray-plugin", "shadow-tls", "restls", "jls", "gost-plugin",
+    "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell",
+    "hysteria2", "anytls", "wireguard", "masque", "trusttunnel", "trusttunnel-h3",
+    "ech-tls-tunnel", "mux", "kcptun",
+    "dns-encrypted", "dns-quic",
+] }
+meow-dns = { git = "https://github.com/meow-rs/meow-rs.git", rev = "bfc7b60965c03743058fe839cd4956f8b4dbbf79", default-features = false, features = [
+    "dns-server", "encrypted", "doh-h2", "quic-dns",
+] }
+meow-proxy = { git = "https://github.com/meow-rs/meow-rs.git", rev = "bfc7b60965c03743058fe839cd4956f8b4dbbf79", default-features = false, features = [
+    "ss", "ss-obfs", "ss-v2ray-plugin", "shadow-tls", "restls", "jls", "gost-plugin",
+    "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell",
+    "hysteria2", "anytls", "wireguard", "masque", "trusttunnel", "trusttunnel-h3",
+    "ech-tls-tunnel", "mux", "kcptun",
+    "public-suffix",
+] }
+meow-rules = { git = "https://github.com/meow-rs/meow-rs.git", rev = "bfc7b60965c03743058fe839cd4956f8b4dbbf79" }
+meow-tunnel = { git = "https://github.com/meow-rs/meow-rs.git", rev = "bfc7b60965c03743058fe839cd4956f8b4dbbf79" }
+meow-listener = { git = "https://github.com/meow-rs/meow-rs.git", rev = "bfc7b60965c03743058fe839cd4956f8b4dbbf79", default-features = false, features = [
+    "listener-http", "listener-socks5", "listener-mixed",
+] }
+meow-anytls = { git = "https://github.com/meow-rs/meow-rs.git", rev = "bfc7b60965c03743058fe839cd4956f8b4dbbf79" }
+lwip = { package = "meow-lwip", git = "https://github.com/meow-rs/meow-rs.git", rev = "bfc7b60965c03743058fe839cd4956f8b4dbbf79", features = ["libc-malloc"] }
+
+# Async & concurrency
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+futures = "0.3"
+parking_lot = "0.12"
+dashmap = "6"
+
+# Serialization & YAML/Regex
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
+fancy-regex = "0.16"
+smol_str = "0.3"
+url = "2"
+
+# GeoIP validation for sideload MMDB
+maxminddb = { version = "0.27", features = ["mmap"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+log = "0.4"
+
+# Low-level & JNI
+anyhow = "1"
+libc = "0.2"
+jni = "0.21"
+
+# mimalloc v2 avoids v3.3 thread-init crashes on Android config reloads (microsoft/mimalloc#1288)
+[target.'cfg(target_os = "android")'.dependencies]
+mimalloc = { version = "0.1", default-features = false, features = ["v2"] }

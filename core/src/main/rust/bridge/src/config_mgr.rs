@@ -1,0 +1,988 @@
+//! Configuration loading, override merging, subscription/provider fetching,
+//! GeoIP sideloading, and provider management for ClashForAndroid.
+
+use crate::http_inbound;
+use crate::logging::{emit_app_log, set_log_level, LogLevel};
+use crate::protect;
+use crate::state::{self, ActiveEngine};
+use anyhow::{anyhow, Context, Result};
+use dashmap::DashMap;
+use fancy_regex::Regex;
+use meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor;
+use meow_config::rule_provider::ProviderType;
+use meow_config::rule_provider_refresh::RefreshSupervisor as RuleProviderRefreshSupervisor;
+use meow_tunnel::Tunnel;
+use parking_lot::RwLock;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::fd::FromRawFd;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use url::Url;
+
+const DEFAULT_PERSIST_OVERRIDE: &str =
+    r#"{"dns":{"enable": false}, "redir-port": 0, "tproxy-port": 0}"#;
+const DEFAULT_SESSION_OVERRIDE: &str = "{}";
+
+const DEFAULT_NAMESERVERS: &[&str] = &[
+    "223.5.5.5",
+    "114.114.114.114",
+    "1.1.1.1",
+    "8.8.8.8",
+];
+
+const DEFAULT_FAKE_IP_FILTER: &[&str] = &[
+    "*.lan",
+    "*.local",
+    "*.localhost",
+    "time.*.com",
+    "time.*.gov",
+    "time.*.edu.cn",
+    "time.*.apple.com",
+    "ntp.*.com",
+    "*.ntp.org.cn",
+    "+.pool.ntp.org",
+    "stun.*.*",
+    "stun.*.*.*",
+    "+.msftconnecttest.com",
+    "+.msftncsi.com",
+    "localhost.ptlogin2.qq.com",
+];
+
+const MINIMAL_DEFAULT_CONFIG: &str = r#"mode: rule
+log-level: info
+allow-lan: false
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 28.0.0.0/8
+  default-nameserver:
+    - 223.5.5.5
+    - 1.1.1.1
+  nameserver:
+    - 223.5.5.5
+    - 1.1.1.1
+    - system
+proxies: []
+proxy-groups: []
+rules:
+  - MATCH,DIRECT
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverrideSlot {
+    Persist = 0,
+    Session = 1,
+}
+
+impl OverrideSlot {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::Session,
+            _ => Self::Persist,
+        }
+    }
+}
+
+fn override_persist_path() -> PathBuf {
+    state::global().home_dir.read().join("override.json")
+}
+
+pub fn read_override(slot: OverrideSlot) -> String {
+    match slot {
+        OverrideSlot::Persist => fs::read_to_string(override_persist_path())
+            .unwrap_or_else(|_| DEFAULT_PERSIST_OVERRIDE.to_string()),
+        OverrideSlot::Session => state::global().session_override.read().clone(),
+    }
+}
+
+pub fn write_override(slot: OverrideSlot, content: &str) {
+    match slot {
+        OverrideSlot::Persist => {
+            let path = override_persist_path();
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(path, content);
+        }
+        OverrideSlot::Session => {
+            *state::global().session_override.write() = content.to_string();
+        }
+    }
+}
+
+pub fn clear_override(slot: OverrideSlot) {
+    match slot {
+        OverrideSlot::Persist => {
+            let _ = fs::remove_file(override_persist_path());
+        }
+        OverrideSlot::Session => {
+            *state::global().session_override.write() = DEFAULT_SESSION_OVERRIDE.to_string();
+        }
+    }
+}
+
+/// Deep-merge JSON override object `patch` onto `base` (skipping `null` fields,
+/// matching ClashForAndroid's `ConfigurationOverride` partial serialization).
+pub fn deep_merge_override(base: &mut Value, patch: &Value) {
+    match (base, patch) {
+        (Value::Object(base_map), Value::Object(patch_map)) => {
+            for (k, v) in patch_map {
+                if v.is_null() {
+                    continue;
+                }
+                match (base_map.get_mut(k), v) {
+                    (Some(existing @ Value::Object(_)), Value::Object(_)) => {
+                        deep_merge_override(existing, v);
+                    }
+                    _ => {
+                        base_map.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (target, replacement) if !replacement.is_null() => {
+            *target = replacement.clone();
+        }
+        _ => {}
+    }
+}
+
+/// Normalize provider path safely under `<profile_dir>/providers/...`
+/// (equivalent to CFA `common.ResolveAsRoot`).
+pub fn resolve_provider_path(profile_dir: &Path, raw_path: &str) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for comp in Path::new(raw_path).components() {
+        if let Component::Normal(seg) = comp {
+            clean.push(seg);
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        clean.push("provider.yaml");
+    }
+    profile_dir.join("providers").join(clean)
+}
+
+pub struct PatchedConfig {
+    pub yaml: String,
+    pub subtitle_pattern: Option<Regex>,
+    pub provider_entries: Vec<(String, String, PathBuf)>,
+    pub group_order: Vec<String>,
+}
+
+/// Parse `<profile_dir>/config.yaml`, apply Persist + Session overrides,
+/// normalize CFA extensions (`clash-for-android`, `dhcp://`, provider paths,
+/// default DNS, bootstrap nameservers), and serialize clean YAML for `meow-config`.
+pub fn unmarshal_and_patch(profile_dir: &Path) -> Result<PatchedConfig> {
+    let config_path = profile_dir.join("config.yaml");
+    let raw_yaml = fs::read_to_string(&config_path)
+        .with_context(|| format!("reading {}", config_path.display()))?;
+
+    let persist = read_override(OverrideSlot::Persist);
+    let session = read_override(OverrideSlot::Session);
+    patch_yaml_str(&raw_yaml, profile_dir, &persist, &session)
+}
+
+pub fn patch_yaml_str(
+    raw_yaml: &str,
+    profile_dir: &Path,
+    persist_json: &str,
+    session_json: &str,
+) -> Result<PatchedConfig> {
+    let mut doc: Value = serde_saphyr::from_str(raw_yaml).context("parsing config.yaml")?;
+    if !doc.is_object() {
+        doc = Value::Object(Map::new());
+    }
+
+    if let Ok(ov) = serde_json::from_str::<Value>(persist_json) {
+        deep_merge_override(&mut doc, &ov);
+    }
+    if let Ok(ov) = serde_json::from_str::<Value>(session_json) {
+        deep_merge_override(&mut doc, &ov);
+    }
+
+    let root = doc
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("config root must be a YAML mapping"))?;
+
+    // Extract CFA-specific extension block before handing YAML to meow-config.
+    let mut append_system_dns = false;
+    let mut subtitle_pattern_str = String::new();
+    if let Some(Value::Object(cfa)) = root.remove("clash-for-android") {
+        if let Some(b) = cfa.get("append-system-dns").and_then(Value::as_bool) {
+            append_system_dns = b;
+        }
+        if let Some(pat) = cfa.get("ui-subtitle-pattern").and_then(Value::as_str) {
+            subtitle_pattern_str = pat.to_string();
+        }
+    }
+
+    let subtitle_pattern = if subtitle_pattern_str.is_empty() {
+        None
+    } else {
+        Some(
+            Regex::new(&subtitle_pattern_str)
+                .map_err(|e| anyhow!("compile ui-subtitle-pattern: {e}"))?,
+        )
+    };
+
+    // Strip desktop/kernel-managed keys; keep `port`/`socks-port`/`mixed-port` so
+    // non-VPN mode (`ClashService`) and `allow-lan` LAN sharing work cleanly.
+    for key in [
+        "interface-name",
+        "external-ui",
+        "external-ui-url",
+        "external-ui-name",
+        "external-controller",
+        "external-controller-tls",
+        "external-controller-unix",
+        "external-controller-pipe",
+        "redir-port",
+        "tproxy-port",
+        "tun",
+        "experimental",
+        "listeners",
+    ] {
+        root.remove(key);
+    }
+
+    // Profile flags: CFA stores selections in its Room database, keeps fake-ip persistence on.
+    let profile = root
+        .entry("profile")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Value::Object(p) = profile {
+        p.insert("store-selected".into(), Value::Bool(false));
+        p.insert("store-fake-ip".into(), Value::Bool(true));
+    }
+
+    // DNS patching (mirrors CFA config/process.go + meow-rs strictness compatibility).
+    patch_dns(root, &mut append_system_dns);
+
+    // Rewrite proxy-providers & rule-providers paths inside `<profile_dir>/providers/`.
+    // Inline providers have no local file; HTTP providers omitting `path:` get a deterministic
+    // sandboxed cache path under `<profile_dir>/providers/` so they never escape to `home_dir`.
+    let mut provider_entries = Vec::new();
+    for section in ["proxy-providers", "rule-providers"] {
+        if let Some(Value::Object(providers)) = root.get_mut(section) {
+            for (name, val) in providers.iter_mut() {
+                let Some(obj) = val.as_object_mut() else {
+                    continue;
+                };
+                let ptype = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if ptype == "inline" {
+                    continue;
+                }
+                let raw_path = obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let url = obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                let resolved = match raw_path {
+                    Some(p) => Some(resolve_provider_path(profile_dir, &p)),
+                    None if ptype == "http" || url.is_some() => {
+                        let safe_name: String = name
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let fallback = format!("{section}_{safe_name}.yaml");
+                        Some(resolve_provider_path(profile_dir, &fallback))
+                    }
+                    None => None,
+                };
+
+                if let Some(resolved) = resolved {
+                    let resolved_str = resolved.to_string_lossy().to_string();
+                    obj.insert("path".into(), Value::String(resolved_str));
+                    if let Some(u) = url {
+                        provider_entries.push((name.clone(), u, resolved));
+                    }
+                }
+            }
+        }
+    }
+
+    // Validate that the profile contains at least one proxy or proxy-provider.
+    let has_proxies = root
+        .get("proxies")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_providers = root
+        .get("proxy-providers")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    if !has_proxies && !has_providers {
+        return Err(anyhow!(
+            "profile does not contain `proxies` or `proxy-providers`"
+        ));
+    }
+
+    // Preserve declared proxy-group order for UI display.
+    let group_order = root
+        .get("proxy-groups")
+        .and_then(Value::as_array)
+        .map(|groups| {
+            groups
+                .iter()
+                .filter_map(|g| g.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Ensure `strict: false` unless explicitly set so legacy Clash configs aren't
+    // blocked on minor unknown keys.
+    if !root.contains_key("strict") {
+        root.insert("strict".into(), Value::Bool(false));
+    }
+
+    let yaml = serde_saphyr::to_string(&doc).context("serializing patched YAML")?;
+    Ok(PatchedConfig {
+        yaml,
+        subtitle_pattern,
+        provider_entries,
+        group_order,
+    })
+}
+
+fn patch_dns(root: &mut Map<String, Value>, append_system_dns: &mut bool) {
+    let dns_enabled = root
+        .get("dns")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("enable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if !dns_enabled {
+        let mut dns = Map::new();
+        dns.insert("enable".into(), Value::Bool(true));
+        dns.insert("use-hosts".into(), Value::Bool(true));
+        dns.insert("enhanced-mode".into(), Value::String("fake-ip".into()));
+        dns.insert(
+            "fake-ip-range".into(),
+            Value::String("28.0.0.0/8".into()),
+        );
+        let ns: Vec<Value> = DEFAULT_NAMESERVERS
+            .iter()
+            .map(|s| Value::String((*s).to_string()))
+            .collect();
+        dns.insert("default-nameserver".into(), Value::Array(ns.clone()));
+        dns.insert("nameserver".into(), Value::Array(ns));
+        dns.insert(
+            "fake-ip-filter".into(),
+            Value::Array(
+                DEFAULT_FAKE_IP_FILTER
+                    .iter()
+                    .map(|s| Value::String((*s).to_string()))
+                    .collect(),
+            ),
+        );
+        root.insert("dns".into(), Value::Object(dns));
+        *append_system_dns = true;
+    }
+
+    if let Some(Value::Object(dns)) = root.get_mut("dns") {
+        // In-process DNS via tun2socks: do not bind a loopback UDP socket.
+        dns.insert("listen".into(), Value::String(String::new()));
+
+        // CFA OverrideSettings writes `enhanced-mode: normal` when disabled; `meow-config`
+        // represents normal mode by omitting `enhanced-mode` (otherwise warns or errors in strict mode).
+        if dns
+            .get("enhanced-mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("normal"))
+        {
+            dns.remove("enhanced-mode");
+        }
+
+        // Rewrite CFA's `dhcp://...` placeholder into meow-rs's `system` upstream.
+        for key in ["nameserver", "fallback", "default-nameserver"] {
+            if let Some(Value::Array(list)) = dns.get_mut(key) {
+                for item in list.iter_mut() {
+                    if let Some(s) = item.as_str() {
+                        if s.starts_with("dhcp://") {
+                            *item = Value::String("system".into());
+                        }
+                    }
+                }
+            }
+        }
+
+        if *append_system_dns {
+            let list = dns
+                .entry("nameserver")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Value::Array(arr) = list {
+                if !arr.iter().any(|v| v.as_str() == Some("system")) {
+                    arr.push(Value::String("system".into()));
+                }
+            }
+        }
+
+        // Guarantee `default-nameserver` is populated with IP literals so DoH/DoT
+        // hostname upstreams in legacy profiles never hit meow-rs's Class A missing-bootstrap error.
+        let default_empty = match dns.get("default-nameserver") {
+            Some(Value::Array(a)) => a.is_empty(),
+            _ => true,
+        };
+        if default_empty {
+            dns.insert(
+                "default-nameserver".into(),
+                Value::Array(
+                    DEFAULT_NAMESERVERS
+                        .iter()
+                        .map(|s| Value::String((*s).to_string()))
+                        .collect(),
+                ),
+            );
+        }
+    }
+}
+
+pub async fn load_profile(profile_dir: &Path) -> Result<()> {
+    let patched = unmarshal_and_patch(profile_dir)?;
+    apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern).await
+}
+
+pub async fn load_default() -> Result<()> {
+    apply_patched_yaml(MINIMAL_DEFAULT_CONFIG, Vec::new(), None).await
+}
+
+async fn apply_patched_yaml(
+    yaml: &str,
+    group_order: Vec<String>,
+    subtitle_pattern: Option<Regex>,
+) -> Result<()> {
+    let config = meow_config::load_config_from_str(yaml).await?;
+
+    set_log_level(LogLevel::from_config_str(&config.general.log_level));
+
+    // Install HostResolver so outbound proxy dials never loop through libc getaddrinfo.
+    meow_common::set_host_resolver(Arc::new(
+        meow_dns::ResolverHostHook::new_with_proxy_resolver(
+            Arc::clone(&config.dns.resolver),
+            config.dns.proxy_resolver.clone(),
+        ),
+    ));
+
+    let health_specs = meow_config::extract_health_check_specs(
+        config.raw.proxy_groups.as_deref().unwrap_or(&[]),
+    );
+    let proxy_providers: Arc<DashMap<String, Arc<meow_config::proxy_provider::ProxyProvider>>> =
+        Arc::new(config.proxy_providers.into_iter().collect());
+    let rule_providers = Arc::new(RwLock::new(config.rule_providers));
+    let raw_proxy_providers = config.raw.proxy_providers.clone();
+
+    let suspended = state::global().suspended.load(Ordering::SeqCst);
+
+    // Build a fresh `Tunnel` per full profile load so `dialer_registry` and
+    // `dns_outbound_cell` (one-shot `OnceLock`s on `Tunnel`) always match the
+    // newly loaded providers and `type: dns` leaves without stale handles.
+    let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
+    tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
+    tunnel.set_dns_outbound_cell(config.provider_dns_cell.clone());
+    tunnel.set_mode(config.general.mode);
+    tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
+    tunnel.update_routing(
+        config.proxies,
+        config.rules,
+        config.sub_rules,
+        config.dialer_registry,
+    );
+    tunnel.spawn_background_tasks();
+
+    let (p_sup, r_sup) = if suspended {
+        (None, None)
+    } else {
+        tunnel.reconcile_health_checks(&health_specs);
+        let ps = ProxyProviderRefreshSupervisor::default();
+        ps.reconcile(&proxy_providers, raw_proxy_providers.as_ref());
+        let rs = RuleProviderRefreshSupervisor::default();
+        rs.reconcile(&rule_providers);
+        (Some(ps), Some(rs))
+    };
+
+    let tunnel_for_listeners = tunnel.clone();
+    let new_engine = ActiveEngine {
+        tunnel,
+        resolver: Arc::clone(&config.dns.resolver),
+        proxy_providers: Arc::clone(&proxy_providers),
+        rule_providers: Arc::clone(&rule_providers),
+        raw_proxy_providers,
+        health_specs,
+        group_order,
+        proxy_provider_refresh: p_sup,
+        rule_provider_refresh: r_sup,
+    };
+
+    let old_engine = state::global().engine.write().replace(new_engine);
+    if let Some(old) = old_engine {
+        let (up, down) = old.tunnel.statistics().snapshot();
+        state::global()
+            .traffic
+            .lock()
+            .on_tunnel_replaced(up.max(0) as u64, down.max(0) as u64);
+        old.tunnel.reconcile_health_checks(&[]);
+        old.tunnel.statistics().close_all_connections();
+        old.tunnel.close_all_udp_sessions();
+    }
+
+    // Reconcile config-driven proxy listeners (`port`/`socks-port`/`mixed-port`):
+    // stops prior listeners before binding new ports; `load_default()` stops all.
+    http_inbound::start_config_listeners(
+        &tunnel_for_listeners,
+        &config.listeners,
+        &config.auth,
+        &config.sniffer,
+    )
+    .await;
+
+    meow_config::proxy_provider::spawn_deferred_initial_fetches(&proxy_providers);
+    *state::global().subtitle_pattern.write() = subtitle_pattern.map(Arc::new);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Fetch & validate profiles (HTTP/HTTPS + Android content://)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct FetchStatusJson<'a> {
+    action: &'a str,
+    args: Vec<String>,
+    progress: i32,
+    max: i32,
+}
+
+async fn fetch_to_file(url_str: &str, dest: &Path) -> Result<()> {
+    let parsed = Url::parse(url_str).with_context(|| format!("invalid url: {url_str}"))?;
+    let bytes = match parsed.scheme() {
+        "http" | "https" => meow_config::internal_http::fetch_direct(url_str)
+            .await
+            .map_err(|e| anyhow!("fetch {url_str}: {e}"))?,
+        "content" => {
+            let u = url_str.to_string();
+            tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                let fd = protect::open_content_fd(&u).map_err(|e| anyhow!(e))?;
+                // SAFETY: `Content.open` returns a freshly detached fd owned by us.
+                let mut file = unsafe { File::from_raw_fd(fd) };
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+            .await??
+        }
+        other => return Err(anyhow!("unsupported scheme '{other}' in {url_str}")),
+    };
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dest, &bytes)?;
+    Ok(())
+}
+
+pub async fn fetch_and_valid<F>(
+    profile_dir: &Path,
+    url: &str,
+    force: bool,
+    report: F,
+) -> Result<()>
+where
+    F: Fn(&str),
+{
+    let config_path = profile_dir.join("config.yaml");
+    if !config_path.exists() || force {
+        let host = Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        let status = serde_json::to_string(&FetchStatusJson {
+            action: "FetchConfiguration",
+            args: vec![host],
+            progress: -1,
+            max: -1,
+        })?;
+        report(&status);
+        fetch_to_file(url, &config_path).await?;
+    }
+
+    let patched = unmarshal_and_patch(profile_dir)?;
+    let total = patched.provider_entries.len() as i32;
+    for (idx, (name, prov_url, prov_path)) in patched.provider_entries.iter().enumerate() {
+        let status = serde_json::to_string(&FetchStatusJson {
+            action: "FetchProviders",
+            args: vec![name.clone()],
+            progress: idx as i32,
+            max: total,
+        })?;
+        report(&status);
+
+        if force || !prov_path.exists() {
+            if let Err(e) = fetch_to_file(prov_url, prov_path).await {
+                emit_app_log(
+                    LogLevel::Warning,
+                    format!("[APP] Prefetch provider '{name}' failed: {e}"),
+                );
+            }
+        }
+    }
+
+    let status = serde_json::to_string(&FetchStatusJson {
+        action: "Verifying",
+        args: Vec::new(),
+        progress: 0xFFFF,
+        max: 0xFFFF,
+    })?;
+    report(&status);
+
+    // Dry-run parse & build to validate the configuration completely.
+    let _cfg = meow_config::load_config_from_str(&patched.yaml).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Providers listing & manual update
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDto {
+    pub name: String,
+    pub vehicle_type: &'static str,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub updated_at: i64,
+}
+
+pub fn query_providers() -> Vec<ProviderDto> {
+    let guard = state::global().engine.read();
+    let Some(engine) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+
+    for entry in engine.proxy_providers.iter() {
+        let p = entry.value();
+        let vehicle = match p.vehicle_type {
+            "HTTP" | "http" => "HTTP",
+            "File" | "file" => "File",
+            _ => "Compatible",
+        };
+        out.push(ProviderDto {
+            name: p.name.clone(),
+            vehicle_type: vehicle,
+            kind: "Proxy",
+            updated_at: (p.updated_at_secs() as i64).saturating_mul(1000),
+        });
+    }
+
+    for entry in engine.rule_providers.read().values() {
+        let vehicle = match entry.provider_type {
+            ProviderType::Http => "HTTP",
+            ProviderType::File => "File",
+            ProviderType::Inline => "Inline",
+        };
+        out.push(ProviderDto {
+            name: entry.name.clone(),
+            vehicle_type: vehicle,
+            kind: "Rule",
+            updated_at: (entry.updated_at_secs() as i64).saturating_mul(1000),
+        });
+    }
+
+    out
+}
+
+pub async fn update_provider(kind: &str, name: &str) -> Result<()> {
+    let (proxy_prov, rule_prov) = {
+        let guard = state::global().engine.read();
+        let Some(engine) = guard.as_ref() else {
+            return Err(anyhow!("engine not loaded"));
+        };
+        match kind {
+            "Proxy" => (
+                engine.proxy_providers.get(name).map(|p| Arc::clone(p.value())),
+                None,
+            ),
+            "Rule" => (
+                None,
+                engine.rule_providers.read().get(name).cloned(),
+            ),
+            _ => return Err(anyhow!("unknown provider type: {kind}")),
+        }
+    };
+
+    if let Some(p) = proxy_prov {
+        p.refresh().await.map_err(|e| anyhow!(e))?;
+        return Ok(());
+    }
+    if let Some(r) = rule_prov {
+        r.refresh().await?;
+        return Ok(());
+    }
+    Err(anyhow!("{kind} provider '{name}' not found"))
+}
+
+// ---------------------------------------------------------------------------
+// Sideload GeoIP MMDB installation
+// ---------------------------------------------------------------------------
+
+pub fn install_sideload_geoip(data: Option<&[u8]>) -> Result<()> {
+    let home = state::global().home_dir.read().clone();
+    let active_mmdb = home.join("Country.mmdb");
+    let default_mmdb = home.join("Country.mmdb.default");
+
+    match data {
+        None => {
+            if default_mmdb.exists() {
+                fs::copy(&default_mmdb, &active_mmdb)
+                    .with_context(|| "restoring default Country.mmdb")?;
+            }
+            Ok(())
+        }
+        Some(bytes) => {
+            maxminddb::Reader::from_source(bytes.to_vec())
+                .map_err(|e| anyhow!("load sideload geoip mmdb: {e}"))?;
+            fs::create_dir_all(&home)?;
+            let tmp = home.join("Country.mmdb.tmp");
+            fs::write(&tmp, bytes)?;
+            fs::rename(&tmp, &active_mmdb)?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_merge_preserves_unspecified_keys() {
+        let mut base: Value = serde_json::json!({
+            "mode": "rule",
+            "dns": {"enable": true, "ipv6": false, "nameserver": ["8.8.8.8"]}
+        });
+        let patch: Value = serde_json::json!({
+            "mode": "global",
+            "dns": {"ipv6": true, "listen": null}
+        });
+        deep_merge_override(&mut base, &patch);
+        assert_eq!(base["mode"], "global");
+        assert_eq!(base["dns"]["enable"], true);
+        assert_eq!(base["dns"]["ipv6"], true);
+        assert_eq!(base["dns"]["nameserver"][0], "8.8.8.8");
+    }
+
+    #[test]
+    fn patch_yaml_rewrites_dhcp_providers_and_strips_listeners() {
+        let yaml = r#"
+port: 7890
+external-controller: 127.0.0.1:9090
+dns:
+  enable: true
+  nameserver:
+    - https://dns.google/dns-query
+    - dhcp://system-dns
+proxies:
+  - name: demo
+    type: ss
+    server: 1.2.3.4
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [demo]
+proxy-providers:
+  sub:
+    type: http
+    url: https://example.com/sub.yaml
+    path: ../../etc/passwd
+rules:
+  - MATCH,Proxy
+"#;
+        let patched = patch_yaml_str(
+            yaml,
+            Path::new("/data/profile1"),
+            r#"{"clash-for-android":{"append-system-dns":true,"ui-subtitle-pattern":"\\[.*\\]"}}"#,
+            "{}",
+        )
+        .unwrap();
+
+        let out: Value = serde_saphyr::from_str(&patched.yaml).unwrap();
+        // `port` is preserved for non-VPN ClashService / LAN sharing; desktop controller is stripped.
+        assert_eq!(out["port"], 7890);
+        assert!(out.get("external-controller").is_none());
+        assert!(out.get("clash-for-android").is_none());
+        assert_eq!(out["dns"]["nameserver"][1], "system");
+        assert!(out["dns"]["default-nameserver"].as_array().unwrap().len() >= 2);
+        assert_eq!(
+            out["proxy-providers"]["sub"]["path"],
+            "/data/profile1/providers/etc/passwd"
+        );
+        assert!(patched.subtitle_pattern.is_some());
+        assert_eq!(patched.group_order, vec!["Proxy"]);
+    }
+
+    #[test]
+    fn patch_yaml_normalizes_normal_dns_and_pathless_http_providers() {
+        let yaml = r#"
+dns:
+  enable: true
+  enhanced-mode: normal
+  nameserver: [223.5.5.5]
+proxies:
+  - name: demo
+    type: direct
+proxy-providers:
+  no_path_sub:
+    type: http
+    url: https://example.com/nodes.yaml
+rule-providers:
+  inline_rules:
+    type: inline
+    behavior: domain
+    payload:
+      - '+.example.com'
+rules:
+  - MATCH,DIRECT
+"#;
+        let patched = patch_yaml_str(yaml, Path::new("/data/p2"), "{}", "{}").unwrap();
+        let out: Value = serde_saphyr::from_str(&patched.yaml).unwrap();
+        assert!(out["dns"].get("enhanced-mode").is_none());
+        assert_eq!(
+            out["proxy-providers"]["no_path_sub"]["path"],
+            "/data/p2/providers/proxy-providers_no_path_sub.yaml"
+        );
+        assert!(out["rule-providers"]["inline_rules"].get("path").is_none());
+        assert_eq!(patched.provider_entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn trusttunnel_h2_and_h3_profiles_compile_and_parse() {
+        let yaml = r#"
+mode: rule
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+proxies:
+  - name: tt-h2
+    type: trusttunnel
+    server: 198.51.100.10
+    port: 443
+    username: alice
+    password: secret
+    sni: example.com
+  - name: tt-h3
+    type: trusttunnel
+    server: 198.51.100.11
+    port: 443
+    username: alice
+    password: secret
+    sni: example.com
+    quic: true
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [tt-h2, tt-h3]
+rules:
+  - MATCH,Proxy
+"#;
+        let cfg = meow_config::load_config_from_str(yaml).await.unwrap();
+        assert!(cfg.proxies.contains_key("tt-h2"));
+        assert!(cfg.proxies.contains_key("tt-h3"));
+    }
+
+    #[tokio::test]
+    async fn minimal_default_config_parses_with_dns_enabled() {
+        let cfg = meow_config::load_config_from_str(MINIMAL_DEFAULT_CONFIG)
+            .await
+            .unwrap();
+        assert!(cfg.dns.enabled);
+    }
+
+    #[tokio::test]
+    async fn patched_cfa_config_loads_into_meow_engine() {
+        let yaml = r#"
+mode: rule
+port: 0
+dns:
+  enable: false
+proxies:
+  - name: "HK [0.5x]"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+    udp: true
+  - name: "JP [1.0x]"
+    type: vless
+    server: 198.51.100.2
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    servername: example.com
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - "HK [0.5x]"
+      - "JP [1.0x]"
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,google.com,Proxy
+  - MATCH,DIRECT
+"#;
+        let patched = patch_yaml_str(
+            yaml,
+            Path::new("/tmp/cfa-test-profile"),
+            r#"{"dns":{"enable":false},"clash-for-android":{"ui-subtitle-pattern":"\\[[^\\]]+\\]"}}"#,
+            r#"{"mode":"global"}"#,
+        )
+        .unwrap();
+
+        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern)
+            .await
+            .unwrap();
+
+        assert_eq!(crate::proxies::query_tunnel_mode_str(), "global");
+        let names = crate::proxies::query_group_names(false);
+        assert!(names.contains(&"GLOBAL".to_string()));
+        assert!(names.contains(&"Proxy".to_string()));
+
+        let group = crate::proxies::query_group("Proxy", "Default").unwrap();
+        assert_eq!(group.kind, "Selector");
+        assert_eq!(group.proxies.len(), 3);
+        assert_eq!(group.proxies[0].title, "HK");
+        assert_eq!(group.proxies[0].subtitle, "[0.5x]");
+        assert_eq!(group.proxies[0].kind, "Shadowsocks");
+        assert_eq!(group.proxies[1].kind, "Vless");
+
+        // Reloading back to default config swaps the Tunnel cleanly with no stale state.
+        load_default().await.unwrap();
+        assert_eq!(crate::proxies::query_tunnel_mode_str(), "rule");
+        assert!(crate::proxies::query_group("Proxy", "Default").is_none());
+    }
+}
