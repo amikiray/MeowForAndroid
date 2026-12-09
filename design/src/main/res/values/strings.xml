@@ -48,8 +48,8 @@
     <string name="application_crashed">Application Crashed</string>
     <string name="application_broken_tips">App lacks the necessary runtime components, which is usually caused by downloading an incomplete apk.</string>
     <string name="reinstall">Reinstall</string>
-    <string name="github_releases">Github Releases</string>
-    <string name="github_releases_url" translatable="false">https://github.com/meow-rs/meow-rs/releases</string>
+    <string name="github_releases">GitHub Releases</string>
+    <string name="github_releases_url" translatable="false">https://github.com/amikiray/MeowForAndroid/releases</string>
 
     <string name="profile">Profile</string>
     <string name="name">Name</string>
@@ -204,13 +204,16 @@
     <string name="sources">Sources</string>
     <string name="donate">Donate</string>
     <string name="clash_wiki">Meow Docs</string>
-    <string name="github_issues">Github Issues</string>
+    <string name="github">GitHub</string>
+    <string name="github_issues">GitHub Issues</string>
     <string name="google_play">Google Play</string>
     <string name="clash_core">Meow Core (meow-rs)</string>
-    <string name="clash_wiki_url" translatable="false">https://github.com/meow-rs/meow-rs</string>
-    <string name="github_issues_url" translatable="false">https://github.com/meow-rs/meow-rs/issues</string>
-    <string name="donate_url" translatable="false">https://github.com/meow-rs/meow-rs</string>
-    <string name="github_url" translatable="false">https://github.com/meow-rs/meow-rs</string>
+    <string name="about_core">Core: meow-rs (Rust)</string>
+    <string name="about_summary">Android proxy client powered by meow-rs, based on ClashForAndroid. Licensed under GPLv3.</string>
+    <string name="clash_wiki_url" translatable="false">https://meow-rs.github.io/meow-rs/</string>
+    <string name="github_issues_url" translatable="false">https://github.com/amikiray/MeowForAndroid/issues</string>
+    <string name="donate_url" translatable="false">https://github.com/amikiray/MeowForAndroid</string>
+    <string name="github_url" translatable="false">https://github.com/amikiray/MeowForAndroid</string>
     <string name="clash_core_url" translatable="false">https://github.com/meow-rs/meow-rs</string>
 
     <string name="tips_properties"><![CDATA[Accept Only <strong>Clash / Meow Config</strong>(including <strong>Proxy</strong>/<strong>Rules</strong>)]]></string>
