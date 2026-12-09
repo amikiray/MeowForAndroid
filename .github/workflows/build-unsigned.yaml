@@ -35,7 +35,7 @@ jobs:
           distribution: 'zulu'
           java-version: 17
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
       - name: Install Android NDK 27 & SDK 34
