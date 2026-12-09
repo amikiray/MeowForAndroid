@@ -924,6 +924,7 @@ rules:
 
     #[tokio::test]
     async fn patched_cfa_config_loads_into_meow_engine() {
+        let _engine_guard = state::TEST_ENGINE_LOCK.lock().await;
         let yaml = r#"
 mode: rule
 port: 0

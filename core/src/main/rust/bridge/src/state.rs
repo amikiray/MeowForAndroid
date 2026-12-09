@@ -136,6 +136,9 @@ pub struct GlobalState {
 
 static STATE: OnceLock<GlobalState> = OnceLock::new();
 
+#[cfg(test)]
+pub static TEST_ENGINE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub fn global() -> &'static GlobalState {
     STATE.get_or_init(|| GlobalState {
         home_dir: RwLock::new(PathBuf::from(".")),
@@ -270,6 +273,7 @@ mod tests {
 
     #[test]
     fn set_suspended_toggle_from_non_tokio_thread_does_not_panic() {
+        let _engine_guard = TEST_ENGINE_LOCK.blocking_lock();
         let yaml = r#"mode: rule
 dns:
   enable: true
