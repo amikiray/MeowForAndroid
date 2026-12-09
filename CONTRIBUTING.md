@@ -1,14 +1,23 @@
-## Contributing to Clash for Android
+# Contributing to Meow for Android
 
-#### Code Style
+## Development Environment
 
-Please use `Android Studio` or `Intellij IDEA` to open the project and use the project code style profile.
+- **Android / Kotlin**: Open the project in Android Studio or IntelliJ IDEA with **JDK 17** and Android SDK (API 34, NDK 27). Use the project Kotlin code style (`Settings` → `Editor` → `Code Style` → `Kotlin` → `Scheme: Project`).
+- **Rust JNI Bridge** (`core/src/main/rust/bridge/`): Format with `rustfmt` and verify changes with:
 
-`File` -> `Settings` -> `Editor` -> `Code Style` -> `C/C++ and Kotlin` -> `Scheme` -> `Project`
+  ```bash
+  cargo test --manifest-path core/src/main/rust/bridge/Cargo.toml
+  ```
 
+## Commit & Pull Request Conventions
 
+- Use capitalized prefixes in commit titles matching existing repository history:
+  - `Feature: ...` — new user-facing capability
+  - `Improve: ...` — performance, UX, or architecture improvement
+  - `Fix: ...` — bug fix
+  - `Chore: ...` — dependencies, docs, CI, or maintenance
+- Open pull requests from a feature branch against `main`; do not commit signing keys (`*.keystore`, `signing.properties`) or local build outputs.
 
-#### License
+## License
 
-Contributing to Clash for Android that assumes you allow code to be merged into closed-source branch of Clash for Android. Other terms follow the [GPLv3](https://www.gnu.org/licenses/gpl-3.0.html)
-
+Contributions to Meow for Android are licensed under the [GPLv3](./LICENSE).
