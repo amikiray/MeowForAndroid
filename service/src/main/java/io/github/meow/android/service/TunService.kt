@@ -28,12 +28,12 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
 
     private var reason: String? = null
     private var started: Boolean = false
+    private val close = CloseModule(this)
     private val revoked = Channel<String>(Channel.CONFLATED)
 
     private val runtime = clashRuntime {
         val store = ServiceStore(self)
 
-        val close = install(CloseModule(self))
         val tun = install(TunModule(self))
         val config = install(ConfigurationModule(self))
         val network = install(NetworkObserveModule(self))
@@ -49,9 +49,11 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
         install(SuspendModule(self))
 
         try {
-            tun.open()
+            if (!close.isClosed) {
+                tun.open()
+            }
 
-            while (isActive) {
+            while (isActive && !close.isClosed) {
                 val quit = select<Boolean> {
                     close.onEvent {
                         true
@@ -113,6 +115,8 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
             return
         }
 
+        close.register()
+
         started = true
         StatusProvider.serviceRunning = true
 
@@ -122,6 +126,11 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!started) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (close.isClosed) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -138,20 +147,29 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
     }
 
     override fun onDestroy() {
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        close.unregister()
 
         if (started) {
             started = false
-            TunModule.requestStop()
 
-            StatusProvider.serviceRunning = false
-            StatusProvider.currentProfile = null
+            // Stop advertising the service as running only after teardown finishes,
+            // otherwise the Quick Settings tile could race a new start against a
+            // half-destroyed service. The boot marker can be cleared immediately.
+            StatusProvider.shouldStartClashOnBoot = false
 
-            sendClashStopped(reason)
-
-            cancelAndJoinBlocking()
+            try {
+                TunModule.requestStop()
+                cancelAndJoinBlocking()
+            } finally {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                StatusProvider.serviceRunning = false
+                StatusProvider.currentProfile = null
+                sendClashStopped(reason)
+            }
 
             Log.i("TunService destroyed: ${reason ?: "successfully"}")
+        } else {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
 
         super.onDestroy()

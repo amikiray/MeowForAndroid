@@ -88,7 +88,7 @@ class Broadcasts(private val context: Application) {
             )
             registered = true
 
-            clashRunning = StatusClient(context).currentProfile() != null
+            clashRunning = StatusClient(context).status().running
         } catch (e: Exception) {
             Log.w("Register global receiver: $e", e)
         }

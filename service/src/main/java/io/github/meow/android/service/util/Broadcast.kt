@@ -7,8 +7,12 @@ import io.github.meow.android.common.constants.Permissions
 import java.util.*
 
 fun Context.sendBroadcastSelf(intent: Intent) {
+    // State changes and stop commands must reach the tile and UI promptly even when
+    // their process is cached; otherwise they can be delayed by hundreds of milliseconds.
     sendBroadcast(
-        intent.setPackage(this.packageName),
+        intent
+            .setPackage(this.packageName)
+            .addFlags(Intent.FLAG_RECEIVER_FOREGROUND),
         Permissions.RECEIVE_SELF_BROADCASTS
     )
 }
