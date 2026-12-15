@@ -11,11 +11,6 @@ class TipsStore(context: Context) {
             .asStoreProvider()
     )
 
-    var requestDonate: Boolean by store.boolean(
-        key = "request_donate",
-        defaultValue = true,
-    )
-
     var primaryVersion: Int by store.int(
         key = "primary_version",
         defaultValue = -1,

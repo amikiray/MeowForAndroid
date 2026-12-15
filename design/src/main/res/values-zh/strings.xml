@@ -85,7 +85,6 @@
     <string name="tips_properties"><![CDATA[仅接受 <strong>Clash / Meow 配置文件</strong>(包含<strong>代理</strong>/<strong>规则</strong>)]]></string>
     <string name="loading">载入中</string>
     <string name="tips_help"><![CDATA[Meow for Android 是一个<strong>免费软件</strong>并且我们<strong>不</strong>为其提供任何服务, <strong>请务必不要反馈非应用自身引起的问题</strong>]]></string>
-    <string name="donate">捐赠</string>
     <string name="allow_all_apps">允许所有应用</string>
     <string name="allow_selected_apps">仅允许已选择的应用</string>
     <string name="deny_selected_apps">不允许已选择的应用</string>
@@ -201,8 +200,6 @@
     <string name="reinstall">重新安装</string>
     <string name="github_releases">GitHub Releases</string>
     <string name="unable_to_start_vpn">无法启动 VPN 组件</string>
-    <string name="request_donate_tips">如果您觉得本应用对您有帮助欢迎在 [帮助] 中给予开发者一点捐赠</string>
-    <string name="request_donate">捐赠</string>
     <string name="version_updated">应用已更新</string>
     <string name="version_updated_tips">设置已被清除，旧的配置文件需要再次保存。</string>
     <string name="active_unsaved_tips">配置文件需要在激活之前保存</string>

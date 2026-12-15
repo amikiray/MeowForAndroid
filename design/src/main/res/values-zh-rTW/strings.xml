@@ -85,7 +85,6 @@
     <string name="tips_properties"><![CDATA[僅接受 <strong>Clash / Meow 設定檔</strong> (包含<strong>Proxy</strong> /<strong>規則</strong>)]]></string>
     <string name="loading">載入中</string>
     <string name="tips_help"><![CDATA[Meow for Android 是一個<strong>免費應用程式</strong>並且我們<strong>不</strong>為其提供任何服務, <strong>請務必不要回報非應用程式自身引起的問題</strong>]]></string>
-    <string name="donate">抖內</string>
     <string name="allow_all_apps">允許所有應用程式</string>
     <string name="allow_selected_apps">僅允許已選擇的應用程式</string>
     <string name="deny_selected_apps">不允許已選擇的應用程式</string>
@@ -201,8 +200,6 @@
     <string name="reinstall">重新安裝</string>
     <string name="github_releases">GitHub Releases</string>
     <string name="unable_to_start_vpn">無法啟動 VPN 元件</string>
-    <string name="request_donate_tips">如果您覺得本應用程式對您有幫助，歡迎在 [幫助] 中給予開發人員一些抖內</string>
-    <string name="request_donate">抖內</string>
     <string name="version_updated">應用程式已更新</string>
     <string name="version_updated_tips">設定已被清除，舊版設定檔需要再次儲存。</string>
     <string name="active_unsaved_tips">設定檔需要在開啟之前儲存</string>
