@@ -7,6 +7,8 @@ import io.github.meow.android.common.log.Log
 import io.github.meow.android.service.StatusProvider
 
 class StatusClient(private val context: Context) {
+    data class Status(val running: Boolean, val profile: String?)
+
     private val uri: Uri
         get() {
             return Uri.Builder()
@@ -15,7 +17,7 @@ class StatusClient(private val context: Context) {
                 .build()
         }
 
-    fun currentProfile(): String? {
+    fun status(): Status {
         return try {
             val result = context.contentResolver.call(
                 uri,
@@ -24,11 +26,16 @@ class StatusClient(private val context: Context) {
                 null
             )
 
-            result?.getString("name")
+            // The provider returns null while the service is stopped and a Bundle
+            // (possibly with a null profile name) while it is running.
+            if (result != null)
+                Status(running = true, profile = result.getString("name"))
+            else
+                Status(running = false, profile = null)
         } catch (e: Exception) {
-            Log.w("Query current profile: $e", e)
+            Log.w("Query service status: $e", e)
 
-            null
+            Status(running = false, profile = null)
         }
     }
 }

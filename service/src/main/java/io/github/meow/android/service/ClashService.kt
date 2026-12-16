@@ -22,11 +22,11 @@ class ClashService : BaseService() {
 
     private var reason: String? = null
     private var started: Boolean = false
+    private val close = CloseModule(this)
 
     private val runtime = clashRuntime {
         val store = ServiceStore(self)
 
-        val close = install(CloseModule(self))
         val config = install(ConfigurationModule(self))
         val network = install(NetworkObserveModule(self))
         val sideload = install(SideloadDatabaseModule(self))
@@ -41,7 +41,7 @@ class ClashService : BaseService() {
         install(SuspendModule(self))
 
         try {
-            while (isActive) {
+            while (isActive && !close.isClosed) {
                 val quit = select<Boolean> {
                     close.onEvent {
                         true
@@ -87,6 +87,8 @@ class ClashService : BaseService() {
             return
         }
 
+        close.register()
+
         started = true
         StatusProvider.serviceRunning = true
 
@@ -96,6 +98,11 @@ class ClashService : BaseService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!started) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (close.isClosed) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -110,18 +117,27 @@ class ClashService : BaseService() {
     }
 
     override fun onDestroy() {
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        close.unregister()
 
         if (started) {
             started = false
-            StatusProvider.serviceRunning = false
-            StatusProvider.currentProfile = null
 
-            sendClashStopped(reason)
+            // See TunService.onDestroy(): keep the running state until teardown ends,
+            // but stop marking the service as a boot-time auto-start target now.
+            StatusProvider.shouldStartClashOnBoot = false
 
-            cancelAndJoinBlocking()
+            try {
+                cancelAndJoinBlocking()
+            } finally {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                StatusProvider.serviceRunning = false
+                StatusProvider.currentProfile = null
+                sendClashStopped(reason)
+            }
 
             Log.i("ClashService destroyed: ${reason ?: "successfully"}")
+        } else {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
 
         super.onDestroy()

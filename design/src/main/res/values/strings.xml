@@ -202,7 +202,6 @@
     <string name="document">Document</string>
     <string name="feedback">Feedback</string>
     <string name="sources">Sources</string>
-    <string name="donate">Donate</string>
     <string name="clash_wiki">Meow Docs</string>
     <string name="github">GitHub</string>
     <string name="github_issues">GitHub Issues</string>
@@ -212,7 +211,6 @@
     <string name="about_summary">Android proxy client powered by meow-rs, based on ClashForAndroid. Licensed under GPLv3.</string>
     <string name="clash_wiki_url" translatable="false">https://meow-rs.github.io/meow-rs/</string>
     <string name="github_issues_url" translatable="false">https://github.com/amikiray/MeowForAndroid/issues</string>
-    <string name="donate_url" translatable="false">https://github.com/amikiray/MeowForAndroid</string>
     <string name="github_url" translatable="false">https://github.com/amikiray/MeowForAndroid</string>
     <string name="clash_core_url" translatable="false">https://github.com/meow-rs/meow-rs</string>
 
@@ -274,9 +272,6 @@
 
     <string name="invalid_log_file">Invalid log file</string>
     <string name="unable_to_start_vpn">Unable to start VPN component</string>
-
-    <string name="request_donate" />
-    <string name="request_donate_tips" />
 
     <string name="version_updated">App Updated</string>
     <string name="version_updated_tips">The settings have been reseted and the old profiles needs to be saved again.</string>
