@@ -20,6 +20,7 @@ class ClashService : BaseService() {
     private val self: ClashService
         get() = this
 
+    @Volatile
     private var reason: String? = null
     private var started: Boolean = false
     private val close = CloseModule(this)
@@ -82,6 +83,7 @@ class ClashService : BaseService() {
 
         if (StatusProvider.serviceRunning) {
             Log.w("ClashService already running; stopping duplicate instance")
+            sendClashStarted()
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
