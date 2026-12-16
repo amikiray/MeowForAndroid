@@ -5,6 +5,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Handler
+import android.os.Looper
 import io.github.meow.android.common.compat.registerReceiverCompat
 import io.github.meow.android.common.constants.Intents
 import io.github.meow.android.common.log.Log
@@ -18,9 +20,15 @@ class Broadcasts(private val context: Application) {
         fun onProfileLoaded()
     }
 
+    @Volatile
     var clashRunning: Boolean = false
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
     private var registered = false
+    @Volatile
+    private var generation = 0
+    private var lastBroadcastGeneration = 0
     private val receivers = mutableListOf<Observer>()
     private val broadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -29,32 +37,35 @@ class Broadcasts(private val context: Application) {
 
             when (intent?.action) {
                 Intents.ACTION_SERVICE_RECREATED -> {
+                    lastBroadcastGeneration = generation
                     clashRunning = false
 
-                    receivers.forEach {
+                    receivers.toList().forEach {
                         it.onServiceRecreated()
                     }
                 }
                 Intents.ACTION_CLASH_STARTED -> {
+                    lastBroadcastGeneration = generation
                     clashRunning = true
 
-                    receivers.forEach {
+                    receivers.toList().forEach {
                         it.onStarted()
                     }
                 }
                 Intents.ACTION_CLASH_STOPPED -> {
+                    lastBroadcastGeneration = generation
                     clashRunning = false
 
-                    receivers.forEach {
+                    receivers.toList().forEach {
                         it.onStopped(intent.getStringExtra(Intents.EXTRA_STOP_REASON))
                     }
                 }
                 Intents.ACTION_PROFILE_CHANGED ->
-                    receivers.forEach {
+                    receivers.toList().forEach {
                         it.onProfileChanged()
                     }
                 Intents.ACTION_PROFILE_LOADED -> {
-                    receivers.forEach {
+                    receivers.toList().forEach {
                         it.onProfileLoaded()
                     }
                 }
@@ -75,6 +86,9 @@ class Broadcasts(private val context: Application) {
             return
 
         try {
+            val currentGen = generation + 1
+            generation = currentGen
+
             context.registerReceiverCompat(
                 broadcastReceiver,
                 IntentFilter().apply {
@@ -88,7 +102,22 @@ class Broadcasts(private val context: Application) {
             )
             registered = true
 
-            clashRunning = StatusClient(context).status().running
+            val running = StatusClient(context).status().running
+            mainHandler.post {
+                // Skip if unregistered, re-registered, or a live broadcast already superseded this snapshot.
+                if (!registered || generation != currentGen || lastBroadcastGeneration == currentGen)
+                    return@post
+
+                if (clashRunning != running) {
+                    clashRunning = running
+                    val snapshot = receivers.toList()
+                    if (running) {
+                        snapshot.forEach { it.onStarted() }
+                    } else {
+                        snapshot.forEach { it.onStopped(null) }
+                    }
+                }
+            }
         } catch (e: Exception) {
             Log.w("Register global receiver: $e", e)
         }
@@ -101,6 +130,7 @@ class Broadcasts(private val context: Application) {
         try {
             context.unregisterReceiver(broadcastReceiver)
             registered = false
+            generation++
 
             clashRunning = false
         } catch (e: Exception) {

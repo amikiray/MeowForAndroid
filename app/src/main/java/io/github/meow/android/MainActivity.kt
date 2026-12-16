@@ -3,6 +3,7 @@ package io.github.meow.android
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import io.github.meow.android.common.log.Log
@@ -38,6 +39,7 @@ class MainActivity : BaseActivity<MainDesign>() {
         design.fetch()
 
         val ticker = ticker(TimeUnit.SECONDS.toMillis(1))
+        var startingUntil = 0L
 
         while (isActive) {
             select<Unit> {
@@ -46,17 +48,30 @@ class MainActivity : BaseActivity<MainDesign>() {
                         Event.ActivityStart,
                         Event.ServiceRecreated,
                         Event.ClashStop, Event.ClashStart,
-                        Event.ProfileLoaded, Event.ProfileChanged -> design.fetch()
+                        Event.ProfileLoaded, Event.ProfileChanged -> {
+                            if (it == Event.ActivityStart ||
+                                it == Event.ServiceRecreated ||
+                                it == Event.ClashStart ||
+                                it == Event.ClashStop
+                            ) {
+                                startingUntil = 0L
+                            }
+                            design.fetch()
+                        }
                         else -> Unit
                     }
                 }
                 design.requests.onReceive {
                     when (it) {
                         MainDesign.Request.ToggleStatus -> {
-                            if (clashRunning)
+                            if (clashRunning) {
+                                startingUntil = 0L
                                 stopClashService()
-                            else
-                                design.startClash()
+                            } else if (SystemClock.elapsedRealtime() >= startingUntil) {
+                                if (design.startClash()) {
+                                    startingUntil = SystemClock.elapsedRealtime() + START_DEBOUNCE_MS
+                                }
+                            }
                         }
                         MainDesign.Request.OpenProxy ->
                             startActivity(ProxyActivity::class.intent)
@@ -121,7 +136,7 @@ class MainActivity : BaseActivity<MainDesign>() {
         }
     }
 
-    private suspend fun MainDesign.startClash() {
+    private suspend fun MainDesign.startClash(): Boolean {
         val active = withProfile { queryActive() }
 
         if (active == null || !active.imported) {
@@ -131,7 +146,7 @@ class MainActivity : BaseActivity<MainDesign>() {
                 }
             }
 
-            return
+            return false
         }
 
         if (!notificationPermissionRequested &&
@@ -150,12 +165,13 @@ class MainActivity : BaseActivity<MainDesign>() {
             }
         }
 
-        try {
+        return try {
             when (val start = startClashService()) {
-                StartClashResult.Started -> Unit
+                StartClashResult.Started -> true
                 StartClashResult.BackgroundStartBlocked -> {
                     Log.w("Start VPN from MainActivity blocked by system")
                     design?.showToast(R.string.unable_to_start_vpn, ToastDuration.Long)
+                    false
                 }
                 is StartClashResult.VpnConsentRequired -> {
                     val result = startActivityForResult(
@@ -165,22 +181,27 @@ class MainActivity : BaseActivity<MainDesign>() {
 
                     if (result.resultCode == RESULT_OK) {
                         when (startClashService()) {
-                            StartClashResult.Started -> Unit
+                            StartClashResult.Started -> true
                             is StartClashResult.VpnConsentRequired -> {
                                 Log.w("VPN consent still required after approval in MainActivity")
                                 design?.showToast(R.string.unable_to_start_vpn, ToastDuration.Long)
+                                false
                             }
                             StartClashResult.BackgroundStartBlocked -> {
                                 Log.w("Start VPN after approval blocked by system")
                                 design?.showToast(R.string.unable_to_start_vpn, ToastDuration.Long)
+                                false
                             }
                         }
+                    } else {
+                        false
                     }
                 }
             }
         } catch (e: Exception) {
             Log.w("Start VPN from MainActivity: $e", e)
             design?.showToast(R.string.unable_to_start_vpn, ToastDuration.Long)
+            false
         }
     }
 
@@ -188,5 +209,9 @@ class MainActivity : BaseActivity<MainDesign>() {
         return withContext(Dispatchers.IO) {
             packageManager.getPackageInfo(packageName, 0).versionName
         }
+    }
+
+    companion object {
+        private const val START_DEBOUNCE_MS = 2_000L
     }
 }
