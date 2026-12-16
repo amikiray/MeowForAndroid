@@ -11,20 +11,29 @@ import io.github.meow.android.service.ClashService
 import io.github.meow.android.service.TunService
 import io.github.meow.android.service.util.sendBroadcastSelf
 
-fun Context.startClashService(): Intent? {
+sealed class StartClashResult {
+    object Started : StartClashResult()
+    object BackgroundStartBlocked : StartClashResult()
+    data class VpnConsentRequired(val intent: Intent) : StartClashResult()
+}
+
+fun Context.startClashService(): StartClashResult {
     val startTun = UiStore(this).enableVpn
 
-    if (startTun) {
+    val serviceIntent = if (startTun) {
         val vpnRequest = VpnService.prepare(this)
         if (vpnRequest != null)
-            return vpnRequest
+            return StartClashResult.VpnConsentRequired(vpnRequest)
 
-        startForegroundServiceCompat(TunService::class.intent)
+        TunService::class.intent
     } else {
-        startForegroundServiceCompat(ClashService::class.intent)
+        ClashService::class.intent
     }
 
-    return null
+    return if (startForegroundServiceCompat(serviceIntent) != null)
+        StartClashResult.Started
+    else
+        StartClashResult.BackgroundStartBlocked
 }
 
 fun Context.stopClashService() {

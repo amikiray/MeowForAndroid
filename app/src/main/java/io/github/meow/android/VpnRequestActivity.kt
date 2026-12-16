@@ -5,12 +5,13 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import io.github.meow.android.common.log.Log
+import io.github.meow.android.util.StartClashResult
 import io.github.meow.android.util.startClashService
 
 /**
- * Obtains VPN consent when a start request comes from a context that cannot handle an
- * activity result itself (the Quick Settings tile). The system confirmation dialog is
- * launched, and the service is started once the user grants permission.
+ * Starts the service from a foreground activity context when invoked from the Quick Settings
+ * tile — either to obtain system VPN consent (which a TileService cannot receive a result
+ * from) or as a foreground fallback when background service start is restricted.
  */
 class VpnRequestActivity : ComponentActivity() {
     private val vpnConsentLauncher = registerForActivityResult(
@@ -18,9 +19,16 @@ class VpnRequestActivity : ComponentActivity() {
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             try {
-                if (startClashService() != null) {
-                    Log.w("VPN consent still required after user approval")
-                    showStartError()
+                when (startClashService()) {
+                    StartClashResult.Started -> Unit
+                    is StartClashResult.VpnConsentRequired -> {
+                        Log.w("VPN consent still required after user approval")
+                        showStartError()
+                    }
+                    StartClashResult.BackgroundStartBlocked -> {
+                        Log.w("Service start blocked after VPN approval")
+                        showStartError()
+                    }
                 }
             } catch (e: Exception) {
                 Log.w("Start VPN after consent: $e", e)
@@ -40,7 +48,7 @@ class VpnRequestActivity : ComponentActivity() {
             return
         }
 
-        val request = try {
+        val result = try {
             startClashService()
         } catch (e: Exception) {
             Log.w("Prepare VPN from tile: $e", e)
@@ -49,17 +57,22 @@ class VpnRequestActivity : ComponentActivity() {
             return
         }
 
-        if (request == null) {
-            finish()
-            return
-        }
-
-        try {
-            vpnConsentLauncher.launch(request)
-        } catch (e: Exception) {
-            Log.w("Launch VPN consent dialog: $e", e)
-            showStartError()
-            finish()
+        when (result) {
+            StartClashResult.Started -> finish()
+            StartClashResult.BackgroundStartBlocked -> {
+                Log.w("Service start blocked even from VpnRequestActivity")
+                showStartError()
+                finish()
+            }
+            is StartClashResult.VpnConsentRequired -> {
+                try {
+                    vpnConsentLauncher.launch(result.intent)
+                } catch (e: Exception) {
+                    Log.w("Launch VPN consent dialog: $e", e)
+                    showStartError()
+                    finish()
+                }
+            }
         }
     }
 
