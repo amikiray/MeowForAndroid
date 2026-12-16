@@ -18,6 +18,7 @@ import io.github.meow.android.common.constants.Permissions
 import io.github.meow.android.common.log.Log
 import io.github.meow.android.common.util.intent
 import io.github.meow.android.remote.StatusClient
+import io.github.meow.android.util.StartClashResult
 import io.github.meow.android.util.startClashService
 import io.github.meow.android.util.stopClashService
 
@@ -63,15 +64,27 @@ class TileService : TileService() {
 
     private fun requestStart() {
         try {
-            val request = startClashService()
-            if (request != null) {
-                startVpnRequest()
-            } else {
-                // The service starts asynchronously. Show the requested state now and
-                // let service broadcasts confirm or correct it when it starts/stops.
-                state = State.Starting
-                currentProfile = ""
+            when (startClashService()) {
+                StartClashResult.Started -> {
+                    // The service starts asynchronously. Show the requested state now and
+                    // let service broadcasts confirm or correct it when it starts/stops.
+                    state = State.Starting
+                    currentProfile = ""
+                }
+                is StartClashResult.VpnConsentRequired -> startVpnRequest()
+                StartClashResult.BackgroundStartBlocked -> {
+                    // Android silently rejects startForegroundService() (returning null)
+                    // when background execution is restricted. Route through the translucent
+                    // activity so the start runs from a foreground context.
+                    Log.w("Background service start blocked from tile; falling back to VpnRequestActivity")
+                    startVpnRequest()
+                }
             }
+        } catch (e: IllegalStateException) {
+            // On Android 12+, ForegroundServiceStartNotAllowedException (an IllegalStateException
+            // subclass) can be thrown from a restricted tile context.
+            Log.w("Start VPN from tile rejected ($e); falling back to VpnRequestActivity", e)
+            startVpnRequest()
         } catch (e: Exception) {
             showStartError("Start VPN from tile", e)
         }

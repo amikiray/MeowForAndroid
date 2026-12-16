@@ -5,11 +5,13 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import io.github.meow.android.common.log.Log
 import io.github.meow.android.common.util.intent
 import io.github.meow.android.common.util.ticker
 import io.github.meow.android.design.MainDesign
 import io.github.meow.android.design.ui.ToastDuration
 import io.github.meow.android.store.TipsStore
+import io.github.meow.android.util.StartClashResult
 import io.github.meow.android.util.startClashService
 import io.github.meow.android.util.stopClashService
 import io.github.meow.android.util.withClash
@@ -148,19 +150,36 @@ class MainActivity : BaseActivity<MainDesign>() {
             }
         }
 
-        val vpnRequest = startClashService()
-
         try {
-            if (vpnRequest != null) {
-                val result = startActivityForResult(
-                    ActivityResultContracts.StartActivityForResult(),
-                    vpnRequest
-                )
+            when (val start = startClashService()) {
+                StartClashResult.Started -> Unit
+                StartClashResult.BackgroundStartBlocked -> {
+                    Log.w("Start VPN from MainActivity blocked by system")
+                    design?.showToast(R.string.unable_to_start_vpn, ToastDuration.Long)
+                }
+                is StartClashResult.VpnConsentRequired -> {
+                    val result = startActivityForResult(
+                        ActivityResultContracts.StartActivityForResult(),
+                        start.intent
+                    )
 
-                if (result.resultCode == RESULT_OK)
-                    startClashService()
+                    if (result.resultCode == RESULT_OK) {
+                        when (startClashService()) {
+                            StartClashResult.Started -> Unit
+                            is StartClashResult.VpnConsentRequired -> {
+                                Log.w("VPN consent still required after approval in MainActivity")
+                                design?.showToast(R.string.unable_to_start_vpn, ToastDuration.Long)
+                            }
+                            StartClashResult.BackgroundStartBlocked -> {
+                                Log.w("Start VPN after approval blocked by system")
+                                design?.showToast(R.string.unable_to_start_vpn, ToastDuration.Long)
+                            }
+                        }
+                    }
+                }
             }
         } catch (e: Exception) {
+            Log.w("Start VPN from MainActivity: $e", e)
             design?.showToast(R.string.unable_to_start_vpn, ToastDuration.Long)
         }
     }
