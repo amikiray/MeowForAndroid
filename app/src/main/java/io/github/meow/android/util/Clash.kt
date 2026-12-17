@@ -6,9 +6,11 @@ import android.net.VpnService
 import io.github.meow.android.common.compat.startForegroundServiceCompat
 import io.github.meow.android.common.constants.Intents
 import io.github.meow.android.common.util.intent
-import io.github.meow.android.design.store.UiStore
 import io.github.meow.android.service.ClashService
+import io.github.meow.android.service.PreferenceProvider
 import io.github.meow.android.service.TunService
+import io.github.meow.android.service.clash.module.CloseModule
+import io.github.meow.android.service.store.ServiceStore
 import io.github.meow.android.service.util.sendBroadcastSelf
 
 sealed class StartClashResult {
@@ -18,7 +20,7 @@ sealed class StartClashResult {
 }
 
 fun Context.startClashService(): StartClashResult {
-    val startTun = UiStore(this).enableVpn
+    val startTun = ServiceStore(this).enableVpn
 
     val serviceIntent = if (startTun) {
         val vpnRequest = VpnService.prepare(this)
@@ -37,5 +39,9 @@ fun Context.startClashService(): StartClashResult {
 }
 
 fun Context.stopClashService() {
+    if (PreferenceProvider.isServiceProcess() && CloseModule.requestClose()) {
+        return
+    }
+
     sendBroadcastSelf(Intent(Intents.ACTION_CLASH_REQUEST_STOP))
 }

@@ -5,9 +5,19 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import io.github.meow.android.common.Global
+import java.util.concurrent.CopyOnWriteArraySet
 
 class StatusProvider : ContentProvider() {
+    interface ServiceStateObserver {
+        fun onServiceStarted() {}
+        fun onServiceStopping() {}
+        fun onServiceStopped(reason: String?) {}
+        fun onProfileLoaded(profile: String?) {}
+    }
+
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         return when (method) {
             METHOD_CURRENT_PROFILE -> {
@@ -61,6 +71,8 @@ class StatusProvider : ContentProvider() {
         const val METHOD_CURRENT_PROFILE = "currentProfile"
 
         private const val CLASH_SERVICE_RUNNING_FILE = "service_running.lock"
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val observers = CopyOnWriteArraySet<ServiceStateObserver>()
 
         @Volatile
         var serviceRunning: Boolean = false
@@ -69,6 +81,8 @@ class StatusProvider : ContentProvider() {
 
                 shouldStartClashOnBoot = value
             }
+        @Volatile
+        var serviceStopping: Boolean = false
         var shouldStartClashOnBoot: Boolean
             get() = Global.application.filesDir.resolve(CLASH_SERVICE_RUNNING_FILE).exists()
             set(value) {
@@ -81,5 +95,37 @@ class StatusProvider : ContentProvider() {
             }
         @Volatile
         var currentProfile: String? = null
+
+        fun addObserver(observer: ServiceStateObserver) {
+            observers.add(observer)
+        }
+
+        fun removeObserver(observer: ServiceStateObserver) {
+            observers.remove(observer)
+        }
+
+        fun hasObservers(): Boolean = observers.isNotEmpty()
+
+        fun notifyStarted() = dispatch { it.onServiceStarted() }
+
+        fun notifyStopping() = dispatch { it.onServiceStopping() }
+
+        fun notifyStopped(reason: String?) = dispatch { it.onServiceStopped(reason) }
+
+        fun notifyProfileLoaded(profile: String?) = dispatch { it.onProfileLoaded(profile) }
+
+        private fun dispatch(action: (ServiceStateObserver) -> Unit) {
+            if (observers.isEmpty())
+                return
+
+            val deliver = {
+                observers.forEach(action)
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                deliver()
+            } else {
+                mainHandler.post(deliver)
+            }
+        }
     }
 }

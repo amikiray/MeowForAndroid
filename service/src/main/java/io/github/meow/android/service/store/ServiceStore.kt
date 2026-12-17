@@ -20,6 +20,11 @@ class ServiceStore(context: Context) {
         to = { it?.toString() ?: "" }
     )
 
+    var enableVpn: Boolean by store.boolean(
+        key = "enable_vpn",
+        defaultValue = true
+    )
+
     var bypassPrivateNetwork: Boolean by store.boolean(
         key = "bypass_private_network",
         defaultValue = true

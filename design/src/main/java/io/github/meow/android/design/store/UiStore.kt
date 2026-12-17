@@ -14,11 +14,6 @@ class UiStore(context: Context) {
             .asStoreProvider()
     )
 
-    var enableVpn: Boolean by store.boolean(
-        key = "enable_vpn",
-        defaultValue = true
-    )
-
     var darkMode: DarkMode by store.enum(
         key = "dark_mode",
         defaultValue = DarkMode.Auto,

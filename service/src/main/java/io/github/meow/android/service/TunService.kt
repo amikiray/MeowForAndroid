@@ -28,11 +28,18 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
 
     @Volatile
     private var reason: String? = null
+    @Volatile
+    private var revokedRequested: Boolean = false
+    @Volatile
+    private var runtimeTerminated: Boolean = false
     private var started: Boolean = false
     private val close = CloseModule(this)
     private val revoked = Channel<String>(Channel.CONFLATED)
 
-    private val runtime = clashRuntime {
+    private val runtime = clashRuntime(onTerminated = {
+        runtimeTerminated = true
+        stopSelf()
+    }) {
         val store = ServiceStore(self)
 
         val tun = install(TunModule(self))
@@ -50,7 +57,7 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
         install(SuspendModule(self))
 
         try {
-            if (!close.isClosed) {
+            if (!close.isClosed && !revokedRequested) {
                 if (store.activeProfile == null) {
                     throw NullPointerException("No profile selected")
                 }
@@ -58,7 +65,7 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
                 tun.open()
             }
 
-            while (isActive && !close.isClosed) {
+            while (isActive && !close.isClosed && !revokedRequested) {
                 val quit = select<Boolean> {
                     close.onEvent {
                         true
@@ -98,9 +105,10 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
             reason = e.message
         } finally {
             withContext(NonCancellable) {
+                StatusProvider.serviceStopping = true
+                StatusProvider.notifyStopping()
+                TunModule.requestStop()
                 tun.close()
-
-                stopSelf()
             }
         }
     }
@@ -115,7 +123,9 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
 
         if (StatusProvider.serviceRunning) {
             Log.w("TunService already running; stopping duplicate instance")
-            sendClashStarted()
+            if (!StatusProvider.serviceStopping) {
+                sendClashStarted()
+            }
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
@@ -124,6 +134,9 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
         close.register()
 
         started = true
+        revokedRequested = false
+        runtimeTerminated = false
+        StatusProvider.serviceStopping = false
         StatusProvider.serviceRunning = true
 
         runtime.launch()
@@ -136,8 +149,10 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
             return START_NOT_STICKY
         }
 
-        if (close.isClosed) {
-            stopSelf()
+        if (close.isClosed || revokedRequested) {
+            if (runtimeTerminated) {
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
 
@@ -149,8 +164,13 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
     override fun onRevoke() {
         Log.w("TunService revoked by system")
         reason = "VPN revoked by system"
+        revokedRequested = true
+        StatusProvider.serviceStopping = true
+        StatusProvider.notifyStopping()
         revoked.trySend("VPN revoked by system")
-        stopSelf()
+        if (!started) {
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {
@@ -170,6 +190,7 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
             } finally {
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 StatusProvider.serviceRunning = false
+                StatusProvider.serviceStopping = false
                 StatusProvider.currentProfile = null
                 sendClashStopped(reason)
             }

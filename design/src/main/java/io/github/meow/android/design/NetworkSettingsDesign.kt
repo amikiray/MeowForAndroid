@@ -5,7 +5,6 @@ import android.os.Build
 import android.view.View
 import io.github.meow.android.design.databinding.DesignSettingsCommonBinding
 import io.github.meow.android.design.preference.*
-import io.github.meow.android.design.store.UiStore
 import io.github.meow.android.design.ui.ToastDuration
 import io.github.meow.android.design.util.applyFrom
 import io.github.meow.android.design.util.bindAppBarElevation
@@ -17,7 +16,6 @@ import kotlinx.coroutines.launch
 
 class NetworkSettingsDesign(
     context: Context,
-    uiStore: UiStore,
     srvStore: ServiceStore,
     running: Boolean,
 ) : Design<NetworkSettingsDesign.Request>(context) {
@@ -42,14 +40,14 @@ class NetworkSettingsDesign(
             val vpnDependencies: MutableList<Preference> = mutableListOf()
 
             val vpn = switch(
-                value = uiStore::enableVpn,
+                value = srvStore::enableVpn,
                 icon = R.drawable.ic_baseline_vpn_lock,
                 title = R.string.route_system_traffic,
                 summary = R.string.routing_via_vpn_service
             ) {
                 listener = OnChangedListener {
                     vpnDependencies.forEach {
-                        it.enabled = uiStore.enableVpn
+                        it.enabled = srvStore.enableVpn
                     }
                 }
             }
