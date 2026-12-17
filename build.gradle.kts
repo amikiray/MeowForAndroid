@@ -39,8 +39,8 @@ subprojects {
             minSdk = 21
             targetSdk = 34
 
-            val defaultVersionName = "2.5.12-alpha"
-            val defaultVersionCode = 205012
+            val defaultVersionName = "3.0.0"
+            val defaultVersionCode = 300000
             versionName = (rootProject.findProperty("VERSION_NAME") as? String)
                 ?.takeIf { it.isNotBlank() }
                 ?: defaultVersionName
