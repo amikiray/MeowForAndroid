@@ -1,0 +1,94 @@
+name: Prepare release
+
+# Step 1 of a release (modelled on meow-rs). Updates defaultVersionName and
+# defaultVersionCode in build.gradle.kts via scripts/release/prepare.sh and
+# pushes one `chore(release): X.Y.Z` commit on branch `release/vX.Y.Z`.
+#
+# The run summary links a prefilled compare page so a maintainer can open the PR
+# (triggering ci.yml), review, and merge it. tag-release.yml handles tagging and
+# publishing once merged into main.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: >-
+          Version to release (e.g. 2.5.13 or 2.5.13-alpha). Empty = infer from
+          current version and commits since the last v* tag.
+        required: false
+        type: string
+        default: ""
+      version_code:
+        description: "Optional integer versionCode override (empty = auto major*100000 + minor*1000 + patch)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release branch
+    if: github.repository == 'amikiray/MeowForAndroid'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Require main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run this workflow from main (got $GITHUB_REF)"
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Bump version
+        id: prepare
+        env:
+          VERSION: ${{ inputs.version }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: scripts/release/prepare.sh ${VERSION:+"$VERSION"}
+
+      - name: Commit and push release branch
+        id: push
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+          PREVIOUS: ${{ steps.prepare.outputs.previous }}
+          VERSION_CODE: ${{ steps.prepare.outputs.version_code }}
+          ACTOR: ${{ github.actor }}
+          ACTOR_ID: ${{ github.actor_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          branch="release/v${VERSION}"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            echo "::error::Branch ${branch} already exists; delete it (or merge its PR) and re-run."
+            exit 1
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git add build.gradle.kts
+          git commit \
+            --author "${ACTOR} <${ACTOR_ID}+${ACTOR}@users.noreply.github.com>" \
+            -m "chore(release): ${VERSION}" \
+            -m "Bump app version from ${PREVIOUS} to ${VERSION} (versionCode=${VERSION_CODE})." \
+            -m "Merging this PR into main triggers tag-release.yml to tag v${VERSION} and publish the signed GitHub Release." \
+            -m "Prepared by ${RUN_URL}"
+          git push -u origin "$branch"
+
+          compare_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/main...${branch}?expand=1&title=chore(release)%3A%20${VERSION}"
+          {
+            echo "### Release branch ready: \`${branch}\`"
+            echo
+            echo "- Version: \`${PREVIOUS}\` → \`${VERSION}\` (\`versionCode=${VERSION_CODE}\`)"
+            echo "- Next step: [Open release PR](${compare_url}), wait for CI checks, and merge into \`main\`."
+          } >> "$GITHUB_STEP_SUMMARY"

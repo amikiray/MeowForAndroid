@@ -1,0 +1,182 @@
+name: Alpha
+
+# Rolling prerelease built from every push to `main`, modelled on meow-rs's
+# `Prerelease-Alpha`. Maintains one GitHub prerelease (`Prerelease-Alpha`) whose
+# tag and signed APK assets are replaced on every build. It is marked prerelease
+# and never "latest", and does not match the `v*` filter of release.yml.
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - ".github/**"
+      - ".idea/**"
+      - ".gitattributes"
+      - ".gitignore"
+      - ".gitmodules"
+      - "**.md"
+      - "LICENSE"
+      - "NOTICE"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: alpha-prerelease
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Compute alpha version
+    # Forks must never publish (or burn minutes on) Prerelease-Alpha.
+    if: github.repository == 'amikiray/MeowForAndroid'
+    runs-on: ubuntu-latest
+    outputs:
+      short_sha: ${{ steps.id.outputs.short_sha }}
+      alpha_version: ${{ steps.id.outputs.alpha_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute identifiers
+        id: id
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA::7}"
+          base=$(awk -F'"' '
+            /val defaultVersionName[[:space:]]*=/ {
+              if (!found) { print $2; found = 1 }
+            }
+          ' build.gradle.kts)
+          if [ -z "$base" ]; then
+            echo "::error::Could not parse defaultVersionName from build.gradle.kts"
+            exit 1
+          fi
+          # Use a dot before the short SHA so GitHub Releases preserves the exact
+          # filename verbatim (GitHub rewrites '+' to '.' on asset upload).
+          if [[ "$base" == *-alpha ]]; then
+            alpha_version="${base}.${short_sha}"
+          else
+            alpha_version="${base}-alpha.${short_sha}"
+          fi
+          {
+            echo "short_sha=${short_sha}"
+            echo "alpha_version=${alpha_version}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Alpha version: ${alpha_version}"
+
+  build:
+    needs: prepare
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ github.sha }}
+      version_name: ${{ needs.prepare.outputs.alpha_version }}
+      sign_required: true
+      artifact_name: alpha-apks
+    secrets: inherit
+
+  publish:
+    name: Update Prerelease-Alpha
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: Prerelease-Alpha
+      SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+      ALPHA_VERSION: ${{ needs.prepare.outputs.alpha_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Skip if a newer commit has landed on main
+        id: fresh
+        run: |
+          set -euo pipefail
+          head=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$head" != "$GITHUB_SHA" ]; then
+            echo "main moved to ${head}; leaving Prerelease-Alpha to that run."
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download build artifacts
+        if: steps.fresh.outputs.stale != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: alpha-apks
+          path: dist
+
+      - name: Write release notes
+        if: steps.fresh.outputs.stale != 'true'
+        run: |
+          set -euo pipefail
+          built=$(date -u +'%Y-%m-%d %H:%M UTC')
+          last=$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA" 2>/dev/null || true)
+          {
+            echo "> **Unstable rolling build of \`main\`** — replaced on every push to \`main\`."
+            echo "> Use the latest tagged release for daily stability."
+            echo
+            echo "- Version: \`v${ALPHA_VERSION}\`"
+            echo "- Commit: [\`${SHORT_SHA}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})"
+            echo "- Built: ${built}"
+            echo
+            echo "### Downloads"
+            echo "- \`meow-${ALPHA_VERSION}-foss-arm64-v8a-release.apk\` — Recommended for most 64-bit Android phones and tablets"
+            echo "- \`meow-${ALPHA_VERSION}-foss-x86_64-release.apk\` — For 64-bit x86 Android devices / emulators"
+            echo "- \`meow-${ALPHA_VERSION}-foss-universal-release.apk\` — Universal 64-bit (\`arm64-v8a\` + \`x86_64\`)"
+            echo
+            echo "### SHA-256 Checksums"
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+            echo
+            if [ -n "$last" ]; then
+              echo "### Commits since ${last}"
+              echo
+              git log --no-merges --pretty='- %s (%h)' -n 50 "${last}..${GITHUB_SHA}"
+              total=$(git rev-list --no-merges --count "${last}..${GITHUB_SHA}")
+              if [ "$total" -gt 50 ]; then
+                echo "- … and $((total - 50)) more: https://github.com/${GITHUB_REPOSITORY}/compare/${last}...${GITHUB_SHA}"
+              fi
+            else
+              echo "### Recent commits"
+              echo
+              git log --no-merges --pretty='- %s (%h)' -n 20 "$GITHUB_SHA"
+            fi
+          } > "$RUNNER_TEMP/notes.md"
+
+      - name: Move tag and publish release
+        if: steps.fresh.outputs.stale != 'true'
+        run: |
+          set -euo pipefail
+          title="Prerelease-Alpha (${SHORT_SHA})"
+
+          mapfile -t files < <(find dist -maxdepth 1 -type f \( -name '*.apk' -o -name '*.apk.sha256' -o -name 'SHA256SUMS.txt' \) | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No release assets found in dist/"
+            exit 1
+          fi
+
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push --force origin "refs/tags/${TAG}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$title" --notes-file "$RUNNER_TEMP/notes.md" \
+              --prerelease --latest=false
+          else
+            gh release create "$TAG" --verify-tag --title "$title" \
+              --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
+          fi
+
+          # Upload new assets before pruning stale ones so the release is never empty.
+          gh release upload "$TAG" "${files[@]}" --clobber
+          new_names=$(for f in "${files[@]}"; do basename "$f"; done)
+          gh release view "$TAG" --json assets --jq '.assets[].name' | while read -r name; do
+            if ! grep -qxF -- "$name" <<< "$new_names"; then
+              echo "Deleting stale asset: $name"
+              gh release delete-asset "$TAG" "$name" --yes
+            fi
+          done

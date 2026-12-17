@@ -1,0 +1,164 @@
+name: Release
+
+# Builds signed 64-bit FOSS APKs and publishes the GitHub Release for a v* tag:
+# on a manual tag push, or via workflow_call from tag-release.yml (because tags
+# pushed with GITHUB_TOKEN do not trigger tag-push workflows).
+# workflow_dispatch runs a dry-run build only (no GitHub Release upload).
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v2.5.13) — dry-run only, no upload"
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "Tag to release (vX.Y.Z); must already exist"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.version_code.outputs.version_code }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - name: Parse tag metadata
+        id: meta
+        env:
+          INPUT_CALL_TAG: ${{ inputs.release_tag }}
+          INPUT_DISPATCH_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_CALL_TAG" ]; then
+            tag="$INPUT_CALL_TAG"
+            publish="true"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_DISPATCH_TAG"
+            publish="false"
+          else
+            tag="$REF_NAME"
+            publish="true"
+          fi
+
+          if [[ "$tag" != v* ]]; then
+            echo "::error::Release tag must start with 'v' (got '${tag}')"
+            exit 1
+          fi
+          version="${tag#v}"
+          if [[ "$version" == *-* ]]; then
+            prerelease="true"
+          else
+            prerelease="false"
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "prerelease=${prerelease}"
+            echo "publish=${publish}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Tag=${tag}, version=${version}, prerelease=${prerelease}, publish=${publish}"
+
+      - name: Checkout build.gradle.kts at tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          sparse-checkout: build.gradle.kts
+          sparse-checkout-cone-mode: false
+
+      - name: Reconcile versionCode for manual tags
+        id: version_code
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          gradle_version=$(awk -F'"' '
+            /val defaultVersionName[[:space:]]*=/ {
+              if (!found) { print $2; found = 1 }
+            }
+          ' build.gradle.kts)
+
+          if [ "$gradle_version" = "$VERSION" ]; then
+            echo "version_code=" >> "$GITHUB_OUTPUT"
+            echo "build.gradle.kts matches tag version (${VERSION}); using declared defaultVersionCode."
+            exit 0
+          fi
+
+          if [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then
+            computed=$(( BASH_REMATCH[1] * 100000 + BASH_REMATCH[2] * 1000 + BASH_REMATCH[3] ))
+            echo "::warning::build.gradle.kts defaultVersionName (${gradle_version}) differs from tag (${VERSION}); overriding VERSION_CODE=${computed}"
+            echo "version_code=${computed}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Tag version '${VERSION}' is not SemVer; keeping build.gradle.kts defaultVersionCode."
+            echo "version_code=" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: prepare
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.prepare.outputs.tag }}
+      version_name: ${{ needs.prepare.outputs.version }}
+      version_code: ${{ needs.prepare.outputs.version_code }}
+      sign_required: ${{ needs.prepare.outputs.publish == 'true' }}
+      artifact_name: release-apks
+    secrets: inherit
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-apks
+          path: dist
+
+      - name: Write release notes
+        run: |
+          set -euo pipefail
+          {
+            echo "## Downloads"
+            echo "- \`meow-${VERSION}-foss-arm64-v8a-release.apk\` — Recommended for most 64-bit Android phones and tablets"
+            echo "- \`meow-${VERSION}-foss-x86_64-release.apk\` — For 64-bit x86 Android devices / emulators"
+            echo "- \`meow-${VERSION}-foss-universal-release.apk\` — Universal 64-bit (\`arm64-v8a\` + \`x86_64\`)"
+            echo
+            echo "## SHA-256 Checksums"
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Meow for Android ${{ env.RELEASE_TAG }}
+          body_path: ${{ runner.temp }}/notes.md
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.apk
+            dist/*.apk.sha256
+            dist/SHA256SUMS.txt
