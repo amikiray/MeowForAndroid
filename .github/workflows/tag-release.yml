@@ -1,0 +1,126 @@
+name: Tag release
+
+# Step 2 of a release (modelled on meow-rs). When a push to main bumps
+# defaultVersionName in build.gradle.kts (e.g. a merged `chore(release): X.Y.Z`
+# PR from prepare-release.yml), tags the merge commit `vX.Y.Z` and invokes
+# release.yml via workflow_call.
+#
+# Pushing a `v*` tag manually still triggers release.yml directly as fallback.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - build.gradle.kts
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Tag version bump
+    if: github.repository == 'amikiray/MeowForAndroid'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect version bump
+        id: detect
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          version_at() {
+            git show "$1:build.gradle.kts" | awk -F'"' '
+              /val defaultVersionName[[:space:]]*=/ {
+                if (!found) { print $2; found = 1 }
+              }
+            '
+          }
+          new=$(version_at "$GITHUB_SHA")
+          old=$(version_at "$BEFORE" 2>/dev/null || true)
+          echo "App version: ${old:-<none>} -> ${new:-<none>}"
+
+          if [ -z "$new" ]; then
+            echo "::error::Could not parse defaultVersionName at ${GITHUB_SHA}"
+            exit 1
+          fi
+          if [ -z "$old" ]; then
+            echo "Previous commit did not define defaultVersionName; skipping auto-tag."
+            exit 0
+          fi
+          if [ "$new" = "$old" ]; then
+            echo "Version unchanged; nothing to release."
+            exit 0
+          fi
+
+          # Compare SemVer properly so prerelease promotions (e.g. 2.5.12-alpha -> 2.5.12)
+          # are recognized as upgrades, unlike GNU sort -V.
+          is_higher=$(python3 - "$old" "$new" <<'PY'
+          import re, sys
+
+          pat = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
+
+          def parse(v: str):
+              m = pat.match(v)
+              if not m:
+                  raise SystemExit(f"Invalid SemVer: {v}")
+              core = tuple(int(x) for x in m.groups()[:3])
+              pre = m.group(4)
+              if pre is None:
+                  return (core, 1, ())
+              parts = tuple((0, int(p)) if p.isdigit() else (1, p) for p in pre.split("."))
+              return (core, 0, parts)
+
+          print("true" if parse(sys.argv[2]) > parse(sys.argv[1]) else "false")
+          PY
+          )
+
+          if [ "$is_higher" != "true" ]; then
+            echo "::warning::Version did not increase (${old} -> ${new}); not tagging."
+            exit 0
+          fi
+
+          if git ls-remote --exit-code --tags origin "refs/tags/v${new}" >/dev/null 2>&1; then
+            echo "::notice::Tag v${new} already exists; skipping."
+            exit 0
+          fi
+
+          echo "version=${new}" >> "$GITHUB_OUTPUT"
+
+      - name: Create and push tag
+        id: tag
+        if: steps.detect.outputs.version != ''
+        env:
+          VERSION: ${{ steps.detect.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$tag" -m "$tag" "$GITHUB_SHA"
+          git push origin "refs/tags/${tag}"
+          echo "::notice::Tagged ${tag} at ${GITHUB_SHA}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Publish release
+    needs: tag
+    if: needs.tag.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      release_tag: ${{ needs.tag.outputs.tag }}
+    secrets: inherit

@@ -1,0 +1,189 @@
+name: Build Android APKs
+
+# Reusable build, test, signing, and packaging workflow shared by ci.yml,
+# alpha.yml, and release.yml so PR checks, rolling prereleases, and tagged
+# releases all run the exact same toolchain and artifact pipeline.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref (commit SHA, branch, or tag) to check out and build"
+        required: false
+        type: string
+        default: ""
+      version_name:
+        description: "Optional VERSION_NAME override passed to Gradle (defaults to build.gradle.kts)"
+        required: false
+        type: string
+        default: ""
+      version_code:
+        description: "Optional VERSION_CODE override passed to Gradle (defaults to build.gradle.kts)"
+        required: false
+        type: string
+        default: ""
+      sign_required:
+        description: "Fail the build if Android release signing secrets are not configured"
+        required: false
+        type: boolean
+        default: false
+      artifact_name:
+        description: "Name of the uploaded workflow artifact"
+        required: false
+        type: string
+        default: "release-apks"
+    secrets:
+      SIGNING_KEYSTORE_BASE64:
+        required: false
+      SIGNING_KEYSTORE_PASSWORD:
+        required: false
+      SIGNING_KEY_ALIAS:
+        required: false
+      SIGNING_KEY_PASSWORD:
+        required: false
+    outputs:
+      signed:
+        description: "Whether the built APKs were signed with the release keystore"
+        value: ${{ jobs.build.outputs.signed }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build 64-bit FOSS APKs
+    runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 17
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install Android NDK 27 & SDK 34
+        run: |
+          set -euo pipefail
+          (yes || true) | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-34" "build-tools;30.0.3" "build-tools;34.0.0"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core/src/main/rust/bridge
+
+      - name: Run Rust bridge tests
+        run: cargo test --manifest-path core/src/main/rust/bridge/Cargo.toml
+
+      - name: Configure release signing
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SIGN_REQUIRED: ${{ inputs.sign_required }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 --decode > release.keystore
+            chmod 600 release.keystore
+            python3 - <<'PY'
+          import os
+          def escape_prop(val: str) -> str:
+              return val.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+          with open("signing.properties", "w", encoding="utf-8") as f:
+              f.write("keystore.path=release.keystore\n")
+              f.write(f"keystore.password={escape_prop(os.environ['KEYSTORE_PASSWORD'])}\n")
+              f.write(f"key.alias={escape_prop(os.environ['KEY_ALIAS'])}\n")
+              f.write(f"key.password={escape_prop(os.environ['KEY_PASSWORD'])}\n")
+          PY
+            chmod 600 signing.properties
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing configured."
+          elif [ "$SIGN_REQUIRED" = "true" ]; then
+            echo "::error::Release signing secrets (SIGNING_KEYSTORE_BASE64, SIGNING_KEYSTORE_PASSWORD, SIGNING_KEY_ALIAS, SIGNING_KEY_PASSWORD) are required."
+            exit 1
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets not configured; building unsigned APKs."
+          fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Assemble 64-bit FOSS release APKs
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          args=(--no-daemon :app:assembleFossRelease)
+          if [ -n "$VERSION_NAME" ]; then
+            args+=("-PVERSION_NAME=${VERSION_NAME}")
+          fi
+          if [ -n "$VERSION_CODE" ]; then
+            args+=("-PVERSION_CODE=${VERSION_CODE}")
+          fi
+          ./gradlew "${args[@]}"
+
+      - name: Verify APKs and generate checksums
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          cp app/build/outputs/apk/foss/release/*.apk dist/
+
+          shopt -s nullglob
+          apks=(dist/*.apk)
+          if [ "${#apks[@]}" -ne 3 ]; then
+            echo "::error::Expected 3 APKs (arm64-v8a, x86_64, universal), found ${#apks[@]}:"
+            ls -la dist/
+            exit 1
+          fi
+
+          if [ "$SIGNED" = "true" ]; then
+            apksigner="${ANDROID_SDK_ROOT}/build-tools/34.0.0/apksigner"
+            for apk in "${apks[@]}"; do
+              if [[ "$apk" == *-unsigned.apk ]]; then
+                echo "::error::Unsigned APK produced when signing was enabled: $apk"
+                exit 1
+              fi
+              "$apksigner" verify --print-certs "$apk"
+            done
+          fi
+
+          (
+            cd dist
+            for apk in *.apk; do
+              sha256sum "$apk" > "${apk}.sha256"
+            done
+            sha256sum *.apk > SHA256SUMS.txt
+          )
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Clean up signing materials
+        if: always()
+        run: rm -f release.keystore signing.properties
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
