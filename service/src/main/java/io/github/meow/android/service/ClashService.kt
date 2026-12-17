@@ -22,10 +22,15 @@ class ClashService : BaseService() {
 
     @Volatile
     private var reason: String? = null
+    @Volatile
+    private var runtimeTerminated: Boolean = false
     private var started: Boolean = false
     private val close = CloseModule(this)
 
-    private val runtime = clashRuntime {
+    private val runtime = clashRuntime(onTerminated = {
+        runtimeTerminated = true
+        stopSelf()
+    }) {
         val store = ServiceStore(self)
 
         val config = install(ConfigurationModule(self))
@@ -70,7 +75,8 @@ class ClashService : BaseService() {
             reason = e.message
         } finally {
             withContext(NonCancellable) {
-                stopSelf()
+                StatusProvider.serviceStopping = true
+                StatusProvider.notifyStopping()
             }
         }
     }
@@ -83,7 +89,9 @@ class ClashService : BaseService() {
 
         if (StatusProvider.serviceRunning) {
             Log.w("ClashService already running; stopping duplicate instance")
-            sendClashStarted()
+            if (!StatusProvider.serviceStopping) {
+                sendClashStarted()
+            }
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
@@ -92,6 +100,8 @@ class ClashService : BaseService() {
         close.register()
 
         started = true
+        runtimeTerminated = false
+        StatusProvider.serviceStopping = false
         StatusProvider.serviceRunning = true
 
         runtime.launch()
@@ -105,7 +115,9 @@ class ClashService : BaseService() {
         }
 
         if (close.isClosed) {
-            stopSelf()
+            if (runtimeTerminated) {
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
 
@@ -133,6 +145,7 @@ class ClashService : BaseService() {
             } finally {
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 StatusProvider.serviceRunning = false
+                StatusProvider.serviceStopping = false
                 StatusProvider.currentProfile = null
                 sendClashStopped(reason)
             }

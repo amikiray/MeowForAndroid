@@ -8,4 +8,5 @@ object Components {
 
     val MAIN_ACTIVITY = ComponentName(packageName, "$componentsPackageName.MainActivity")
     val PROPERTIES_ACTIVITY = ComponentName(packageName, "$componentsPackageName.PropertiesActivity")
+    val TILE_SERVICE = ComponentName(packageName, "$componentsPackageName.TileService")
 }

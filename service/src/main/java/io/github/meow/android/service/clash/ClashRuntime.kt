@@ -18,7 +18,10 @@ interface ClashRuntime {
     fun requestGc()
 }
 
-fun CoroutineScope.clashRuntime(block: suspend ClashRuntimeScope.() -> Unit): ClashRuntime {
+fun CoroutineScope.clashRuntime(
+    onTerminated: () -> Unit = {},
+    block: suspend ClashRuntimeScope.() -> Unit,
+): ClashRuntime {
     return object : ClashRuntime {
         override fun launch() {
             launch(Dispatchers.IO) {
@@ -29,19 +32,26 @@ fun CoroutineScope.clashRuntime(block: suspend ClashRuntimeScope.() -> Unit): Cl
                         Clash.reset()
                         Clash.clearOverride(Clash.OverrideSlot.Session)
 
-                        val scope = object : ClashRuntimeScope {
-                            override fun <E, T : Module<E>> install(module: T): T {
-                                launch {
-                                    module.execute()
-                                }
+                        val moduleJob = Job(coroutineContext[Job])
+                        val moduleScope = CoroutineScope(coroutineContext + moduleJob)
 
-                                return module
+                        try {
+                            val scope = object : ClashRuntimeScope {
+                                override fun <E, T : Module<E>> install(module: T): T {
+                                    moduleScope.launch {
+                                        module.execute()
+                                    }
+
+                                    return module
+                                }
+                            }
+
+                            scope.block()
+                        } finally {
+                            withContext(NonCancellable) {
+                                moduleJob.cancelAndJoin()
                             }
                         }
-
-                        scope.block()
-
-                        cancel()
                     } finally {
                         withContext(NonCancellable) {
                             Clash.reset()
@@ -51,6 +61,11 @@ fun CoroutineScope.clashRuntime(block: suspend ClashRuntimeScope.() -> Unit): Cl
                         }
                     }
                 }
+
+                // Tear down all modules and reset the native core on Dispatchers.IO before
+                // asking Android to destroy the service, so Service.onDestroy() returns
+                // immediately without blocking the `:background` main thread.
+                onTerminated()
             }
         }
 

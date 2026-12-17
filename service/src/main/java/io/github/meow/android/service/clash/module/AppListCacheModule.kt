@@ -6,14 +6,16 @@ import android.content.pm.PackageInfo
 import io.github.meow.android.common.log.Log
 import io.github.meow.android.core.Clash
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import java.util.concurrent.TimeUnit
 
 class AppListCacheModule(service: Service) : Module<Unit>(service) {
     private fun PackageInfo.uniqueUidName(): String =
         if (sharedUserId != null && sharedUserId.isNotBlank()) sharedUserId else packageName
 
-    private fun reload() {
+    private suspend fun reload() {
         val packages = service.packageManager.getInstalledPackages(0)
             .groupBy { it.uniqueUidName() }
             .map { (_, v) ->
@@ -28,6 +30,9 @@ class AppListCacheModule(service: Service) : Module<Unit>(service) {
                     info.applicationInfo.uid to info.uniqueUidName()
                 }
             }
+
+        if (!currentCoroutineContext().isActive)
+            return
 
         Clash.notifyInstalledAppsChanged(packages)
 

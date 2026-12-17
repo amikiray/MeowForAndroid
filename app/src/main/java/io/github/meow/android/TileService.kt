@@ -1,23 +1,18 @@
 package io.github.meow.android
 
 import android.app.PendingIntent
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.graphics.drawable.Icon
 import android.os.Build
+import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
 import androidx.annotation.RequiresApi
 import io.github.meow.android.common.compat.pendingIntentFlags
-import io.github.meow.android.common.compat.registerReceiverCompat
-import io.github.meow.android.common.constants.Intents
-import io.github.meow.android.common.constants.Permissions
 import io.github.meow.android.common.log.Log
 import io.github.meow.android.common.util.intent
-import io.github.meow.android.remote.StatusClient
+import io.github.meow.android.service.StatusProvider
 import io.github.meow.android.util.StartClashResult
 import io.github.meow.android.util.startClashService
 import io.github.meow.android.util.stopClashService
@@ -30,46 +25,49 @@ class TileService : TileService() {
         Running(true),
         Stopping(false),
         // User requested a start while a previous stop is still tearing down;
-        // start once ACTION_CLASH_STOPPED confirms teardown has finished.
+        // start once onServiceStopped() confirms teardown has finished.
         Restarting(true),
     }
 
     private var state = State.Stopped
     private var currentProfile = ""
-    private var receiverRegistered = false
+    private var lastClickAt = 0L
+    private var listening = false
+    private var observerRegistered = false
+    private val tileIcon by lazy { Icon.createWithResource(this, R.drawable.ic_logo_service) }
 
     override fun onClick() {
-        // Use the state kept in sync by service broadcasts and onStartListening().
-        // A ContentProvider query here would block while the background process is
-        // being unfrozen, making the tile feel unresponsive.
+        val now = SystemClock.elapsedRealtime()
+        if (lastClickAt != 0L && now - lastClickAt < CLICK_DEBOUNCE_MS) {
+            return
+        }
+        lastClickAt = now
+
         when (state) {
             State.Stopped -> requestStart()
             State.Starting, State.Running -> {
+                transitionTo(State.Stopping)
                 stopClashService()
-                state = State.Stopping
-                currentProfile = ""
             }
-            State.Stopping -> {
-                state = State.Restarting
-                currentProfile = ""
-            }
-            State.Restarting -> {
-                state = State.Stopping
-                currentProfile = ""
-            }
+            State.Stopping -> transitionTo(State.Restarting)
+            State.Restarting -> transitionTo(State.Stopping)
         }
 
         updateTile()
+    }
+
+    private fun transitionTo(newState: State, profile: String = "") {
+        state = newState
+        currentProfile = profile
     }
 
     private fun requestStart() {
         try {
             when (startClashService()) {
                 StartClashResult.Started -> {
-                    // The service starts asynchronously. Show the requested state now and
-                    // let service broadcasts confirm or correct it when it starts/stops.
-                    state = State.Starting
-                    currentProfile = ""
+                    // The service starts asynchronously in this process. Reflect the
+                    // requested state immediately and let in-process callbacks confirm it.
+                    transitionTo(State.Starting)
                 }
                 is StartClashResult.VpnConsentRequired -> startVpnRequest()
                 StartClashResult.BackgroundStartBlocked -> {
@@ -77,24 +75,29 @@ class TileService : TileService() {
                     // when background execution is restricted. Route through the translucent
                     // activity so the start runs from a foreground context.
                     Log.w("Background service start blocked from tile; falling back to VpnRequestActivity")
-                    startVpnRequest()
+                    startVpnRequest(markStarting = true)
                 }
             }
         } catch (e: IllegalStateException) {
             // On Android 12+, ForegroundServiceStartNotAllowedException (an IllegalStateException
             // subclass) can be thrown from a restricted tile context.
             Log.w("Start VPN from tile rejected ($e); falling back to VpnRequestActivity", e)
-            startVpnRequest()
+            startVpnRequest(markStarting = true)
         } catch (e: Exception) {
             showStartError("Start VPN from tile", e)
         }
     }
 
-    private fun startVpnRequest() {
+    private fun startVpnRequest(markStarting: Boolean = false) {
         // A TileService cannot receive the result of the system VPN confirmation dialog.
         // Route through a transparent activity whenever Android requires VPN consent again
         // (for example after the VPN authorization was revoked or taken over by another app).
         val launch = {
+            if (markStarting) {
+                transitionTo(State.Starting)
+                updateTile()
+            }
+
             try {
                 val intent = VpnRequestActivity::class.intent
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -113,6 +116,8 @@ class TileService : TileService() {
                     startActivityAndCollapse(intent)
                 }
             } catch (e: Exception) {
+                transitionTo(State.Stopped)
+                updateTile()
                 showStartError("Launch VPN request from tile", e)
             }
         }
@@ -133,19 +138,11 @@ class TileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
 
-        if (!receiverRegistered) {
-            registerReceiverCompat(
-                receiver,
-                IntentFilter().apply {
-                    addAction(Intents.ACTION_CLASH_STARTED)
-                    addAction(Intents.ACTION_CLASH_STOPPED)
-                    addAction(Intents.ACTION_PROFILE_LOADED)
-                    addAction(Intents.ACTION_SERVICE_RECREATED)
-                },
-                permission = Permissions.RECEIVE_SELF_BROADCASTS,
-                exported = false
-            )
-            receiverRegistered = true
+        listening = true
+
+        if (!observerRegistered) {
+            StatusProvider.addObserver(serviceObserver)
+            observerRegistered = true
         }
 
         refreshStatus()
@@ -156,10 +153,23 @@ class TileService : TileService() {
     override fun onStopListening() {
         super.onStopListening()
 
-        if (receiverRegistered) {
-            receiverRegistered = false
-            unregisterReceiver(receiver)
+        listening = false
+
+        // Keep observing if a pending restart is waiting for teardown to finish so
+        // collapsing the shade right after tapping does not drop the restart.
+        if (observerRegistered && state != State.Restarting) {
+            observerRegistered = false
+            StatusProvider.removeObserver(serviceObserver)
         }
+    }
+
+    override fun onDestroy() {
+        if (observerRegistered) {
+            observerRegistered = false
+            StatusProvider.removeObserver(serviceObserver)
+        }
+
+        super.onDestroy()
     }
 
     private fun updateTile() {
@@ -170,67 +180,102 @@ class TileService : TileService() {
         else
             Tile.STATE_INACTIVE
 
-        tile.label = if (currentProfile.isEmpty())
-            getText(R.string.launch_name)
-        else
+        tile.label = if (state == State.Running && currentProfile.isNotEmpty())
             currentProfile
+        else
+            getText(R.string.launch_name)
 
-        tile.icon = Icon.createWithResource(this, R.drawable.ic_logo_service)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = when (state) {
+                State.Stopped -> getText(R.string.stopped)
+                State.Starting, State.Restarting -> getText(R.string.starting)
+                State.Running -> getText(R.string.running)
+                State.Stopping -> getText(R.string.stopping)
+            }
+        }
+
+        tile.icon = tileIcon
 
         tile.updateTile()
     }
 
     private fun refreshStatus() {
-        val status = StatusClient(this).status()
-
-        state = if (status.running) State.Running else State.Stopped
-        currentProfile = status.profile ?: ""
+        // TileService runs in `:background` alongside TunService/ClashService, so
+        // reading StatusProvider is an in-process volatile read with zero IPC.
+        when {
+            StatusProvider.serviceStopping -> {
+                if (state != State.Restarting) {
+                    transitionTo(State.Stopping)
+                }
+            }
+            StatusProvider.serviceRunning -> {
+                transitionTo(State.Running, StatusProvider.currentProfile ?: "")
+            }
+            else -> transitionTo(State.Stopped)
+        }
     }
 
-    private val receiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            when (intent?.action) {
-                Intents.ACTION_CLASH_STARTED -> {
-                    when (state) {
-                        State.Stopped, State.Starting -> {
-                            state = State.Running
-                            currentProfile = ""
-                        }
-                        State.Running -> Unit
-                        State.Stopping, State.Restarting -> {
-                            // The initial stop broadcast may have raced Service.onCreate().
-                            // CloseModule registers synchronously before ACTION_CLASH_STARTED,
-                            // so retrying now is guaranteed to reach the running service.
-                            stopClashService()
-                            currentProfile = ""
-                        }
+    private val serviceObserver: StatusProvider.ServiceStateObserver =
+        object : StatusProvider.ServiceStateObserver {
+        override fun onServiceStarted() {
+            when (state) {
+                State.Stopped, State.Starting -> {
+                    transitionTo(State.Running, StatusProvider.currentProfile ?: "")
+                }
+                State.Running -> {
+                    val loaded = StatusProvider.currentProfile
+                    if (!loaded.isNullOrEmpty()) {
+                        currentProfile = loaded
                     }
                 }
-                Intents.ACTION_CLASH_STOPPED -> {
-                    val shouldRestart = state == State.Restarting
-                    state = State.Stopped
+                State.Stopping, State.Restarting -> {
+                    // The initial stop may have raced Service.onCreate(). CloseModule
+                    // registers synchronously before sendClashStarted(), so retrying now
+                    // reaches the running service directly in-process.
+                    stopClashService()
                     currentProfile = ""
-
-                    if (shouldRestart) {
-                        requestStart()
-                    }
-                }
-                Intents.ACTION_SERVICE_RECREATED -> {
-                    // Starting the service can cold-launch the background process. Only treat
-                    // recreation as an unexpected stop when we thought the service was running.
-                    if (state == State.Running) {
-                        state = State.Stopped
-                        currentProfile = ""
-                    }
-                }
-                Intents.ACTION_PROFILE_LOADED -> {
-                    if (state != State.Stopping && state != State.Restarting) {
-                        refreshStatus()
-                    }
                 }
             }
 
             updateTile()
         }
+
+        override fun onServiceStopping() {
+            if (state == State.Running || state == State.Starting) {
+                transitionTo(State.Stopping)
+                updateTile()
+            }
+        }
+
+        override fun onServiceStopped(reason: String?) {
+            val shouldRestart = state == State.Restarting
+            transitionTo(State.Stopped)
+
+            if (shouldRestart) {
+                requestStart()
+            }
+
+            updateTile()
+
+            if (!listening && observerRegistered) {
+                observerRegistered = false
+                StatusProvider.removeObserver(this)
+            }
+        }
+
+        override fun onProfileLoaded(profile: String?) {
+            if (state == State.Stopping || state == State.Restarting || StatusProvider.serviceStopping) {
+                return
+            }
+
+            if (StatusProvider.serviceRunning) {
+                transitionTo(State.Running, profile ?: StatusProvider.currentProfile ?: "")
+                updateTile()
+            }
+        }
+    }
+
+    companion object {
+        private const val CLICK_DEBOUNCE_MS = 350L
     }
 }
