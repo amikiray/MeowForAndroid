@@ -1,3 +1,11 @@
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/logo.svg">
+    <img src="./assets/logo.svg" alt="Meow for Android" width="128">
+  </picture>
+</div>
+
 # Meow for Android
 
 A graphical Android client powered by the Rust [meow-rs](https://github.com/meow-rs/meow-rs) core (based on [ClashForAndroid](https://github.com/Kr328/ClashForAndroid)).
