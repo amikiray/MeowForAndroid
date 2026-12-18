@@ -10,9 +10,15 @@
         android:strokeColor="?attr/colorLogoBody"
         android:strokeLineCap="round"
         android:strokeWidth="5" />
+    <!-- Light mode: solid body + solid eyes (avoids anti-alias seam). Dark mode: transparent. -->
     <path
-        android:fillColor="?attr/colorLogoBody"
+        android:fillColor="?attr/colorLogoBodySolid"
         android:pathData="M 35.3,8.4 Q 40.6,7.8 46.0,9.6 C 50.8,6.7 55.5,3.7 59.4,1.9 C 60.6,1.4 61.3,2.4 60.6,3.8 C 58.5,8.4 56.1,13.2 54.9,18.0 C 58.5,22.7 59.1,29.3 56.1,34.6 C 53.7,38.8 49.6,40.6 46.6,41.2 C 48.7,45.9 49.9,51.9 50.4,57.2 C 52.8,59.6 51.9,62.5 48.4,62.5 L 21.0,62.5 C 15.1,62.5 12.7,57.2 13.3,49.5 C 13.9,38.8 16.2,28.1 19.2,19.7 C 21.6,10.8 24.6,3.1 28.7,1.9 C 32.1,1.1 34.1,4.3 35.3,8.4 Z"
+        tools:ignore="VectorPath" />
+    <!-- Dark mode: CCW eye cutouts let any dark surface show through cleanly. Light mode: transparent. -->
+    <path
+        android:fillColor="?attr/colorLogoBodyCutout"
+        android:pathData="M 35.3,8.4 Q 40.6,7.8 46.0,9.6 C 50.8,6.7 55.5,3.7 59.4,1.9 C 60.6,1.4 61.3,2.4 60.6,3.8 C 58.5,8.4 56.1,13.2 54.9,18.0 C 58.5,22.7 59.1,29.3 56.1,34.6 C 53.7,38.8 49.6,40.6 46.6,41.2 C 48.7,45.9 49.9,51.9 50.4,57.2 C 52.8,59.6 51.9,62.5 48.4,62.5 L 21.0,62.5 C 15.1,62.5 12.7,57.2 13.3,49.5 C 13.9,38.8 16.2,28.1 19.2,19.7 C 21.6,10.8 24.6,3.1 28.7,1.9 C 32.1,1.1 34.1,4.3 35.3,8.4 Z M 37.089,26.872 C 36.896,24.117 34.641,22.031 32.051,22.212 C 29.462,22.393 27.519,24.773 27.711,27.528 C 27.904,30.283 30.159,32.369 32.749,32.188 C 35.338,32.007 37.281,29.627 37.089,26.872 Z M 52.079,28.008 C 52.356,25.371 50.844,23.051 48.702,22.826 C 46.560,22.601 44.598,24.556 44.321,27.192 C 44.044,29.829 45.556,32.149 47.698,32.374 C 49.840,32.599 51.802,30.644 52.079,28.008 Z"
         tools:ignore="VectorPath" />
     <path
         android:fillColor="?attr/colorLogoEye"
