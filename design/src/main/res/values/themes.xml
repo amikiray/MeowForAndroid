@@ -23,7 +23,8 @@
         <item name="colorSecondary">?attr/colorPrimary</item>
         <item name="colorOnSecondary">?attr/colorOnPrimary</item>
         <item name="colorControlActivated">?attr/colorPrimary</item>
-        <item name="colorLogoOutline">@android:color/transparent</item>
+        <item name="colorLogoBody">@color/color_logo_dark</item>
+        <item name="colorLogoEye">@color/color_logo_eye_light</item>
         <item name="android:textColor">?attr/colorControlNormal</item>
         <item name="android:windowBackground">@color/color_light_background</item>
     </style>
@@ -48,7 +49,8 @@
         <item name="colorOnSecondary">?attr/colorOnPrimary</item>
         <item name="colorControlActivated">?attr/colorPrimary</item>
         <item name="colorClashStopped">?attr/colorSurface</item>
-        <item name="colorLogoOutline">@color/color_logo_dark_outline</item>
+        <item name="colorLogoBody">@android:color/white</item>
+        <item name="colorLogoEye">@color/color_logo_dark</item>
         <item name="android:textColor">?attr/colorControlNormal</item>
     </style>
 
@@ -78,7 +80,8 @@
         <item name="colorSecondary">?attr/colorPrimary</item>
         <item name="colorOnSecondary">?attr/colorOnPrimary</item>
         <item name="colorControlActivated">?attr/colorPrimary</item>
-        <item name="colorLogoOutline">@android:color/transparent</item>
+        <item name="colorLogoBody">@color/color_logo_dark</item>
+        <item name="colorLogoEye">@color/color_logo_eye_light</item>
         <item name="android:textColor">?attr/colorControlNormal</item>
 
         <item name="bottomSheetStyle">@style/AppBottomSheetStyle</item>
@@ -100,7 +103,8 @@
         <item name="colorOnSecondary">?attr/colorOnPrimary</item>
         <item name="colorControlActivated">?attr/colorPrimary</item>
         <item name="colorClashStopped">?attr/colorSurface</item>
-        <item name="colorLogoOutline">@color/color_logo_dark_outline</item>
+        <item name="colorLogoBody">@android:color/white</item>
+        <item name="colorLogoEye">@color/color_logo_dark</item>
         <item name="android:textColor">?attr/colorControlNormal</item>
 
         <item name="bottomSheetStyle">@style/AppBottomSheetStyle</item>
@@ -132,7 +136,8 @@
         <item name="colorOnSecondary">?attr/colorOnPrimary</item>
         <item name="colorControlActivated">?attr/colorPrimary</item>
         <item name="colorLogo">?attr/colorControlActivated</item>
-        <item name="colorLogoOutline">@android:color/transparent</item>
+        <item name="colorLogoBody">@color/color_logo_dark</item>
+        <item name="colorLogoEye">@color/color_logo_eye_light</item>
         <item name="android:textColor">?attr/colorControlNormal</item>
 
         <item name="bottomSheetDialogTheme">@style/AppBottomSheetDialogLight</item>
@@ -156,7 +161,8 @@
         <item name="colorControlActivated">?attr/colorPrimary</item>
         <item name="colorClashStopped">?attr/colorSurface</item>
         <item name="colorLogo">?attr/colorControlNormal</item>
-        <item name="colorLogoOutline">@color/color_logo_dark_outline</item>
+        <item name="colorLogoBody">@android:color/white</item>
+        <item name="colorLogoEye">@color/color_logo_dark</item>
         <item name="android:textColor">?attr/colorControlNormal</item>
 
         <item name="bottomSheetDialogTheme">@style/AppBottomSheetDialogDark</item>
