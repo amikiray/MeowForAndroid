@@ -164,7 +164,8 @@ pub async fn start_config_listeners(
         let listener = MixedListener::new(tunnel.clone(), bound, nl.name.clone())
             .with_sniffer(Arc::clone(&sniffer))
             .with_auth(Arc::clone(auth))
-            .with_lan_acl(Arc::clone(&listeners.lan_acl))
+            .with_lan_acl_slot(Arc::clone(&listeners.lan_acl_slot))
+            .with_client_acl(nl.client_acl.clone())
             .with_max_connections(nl.max_connections)
             .with_tcp_keepalive(listeners.tcp_keepalive)
             .with_route_override(nl.route_override.clone());

@@ -480,7 +480,7 @@ fn query_uid_from_procfs(protocol: i32, source: SocketAddr) -> i32 {
 
 fn format_proc_ip(octets: &[u8]) -> String {
     let mut out = String::with_capacity(octets.len() * 2);
-    for chunk in octets.chunks_exact(4) {
+    for chunk in octets.as_chunks::<4>().0 {
         let word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         for b in word.to_ne_bytes() {
             use std::fmt::Write;

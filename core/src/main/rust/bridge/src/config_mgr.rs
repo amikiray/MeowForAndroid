@@ -355,6 +355,17 @@ pub fn patch_yaml_str(
         root.insert("strict".into(), Value::Bool(false));
     }
 
+    // Default `global-ua` to our Clash-compatible Android User-Agent when the profile
+    // does not specify one, because `meow_config::load_config_from_str` resets global UA
+    // from `raw.global_ua` on every load.
+    let has_global_ua = root
+        .get("global-ua")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_global_ua {
+        root.insert("global-ua".into(), Value::String(state::default_user_agent()));
+    }
+
     let yaml = serde_saphyr::to_string(&doc).context("serializing patched YAML")?;
     Ok(PatchedConfig {
         yaml,
@@ -474,7 +485,22 @@ async fn apply_patched_yaml(
 ) -> Result<()> {
     let config = meow_config::load_config_from_str(yaml).await?;
 
+    // Preserve Android's Clash-compatible User-Agent when a minimal/default config omits `global-ua`.
+    if config
+        .raw
+        .global_ua
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        meow_common::set_global_ua(Some(&state::default_user_agent()));
+    }
+
     set_log_level(LogLevel::from_config_str(&config.general.log_level));
+    meow_common::dial::set_tcp_concurrent(config.general.tcp_concurrent);
+    if let Ok(keepalive) = meow_config::resolve_outbound_tcp_keepalive(&config.raw) {
+        meow_common::set_outbound_tcp_keepalive(keepalive);
+    }
+    meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
 
     // Install HostResolver so outbound proxy dials never loop through libc getaddrinfo.
     meow_common::set_host_resolver(Arc::new(
@@ -497,7 +523,10 @@ async fn apply_patched_yaml(
     // Build a fresh `Tunnel` per full profile load so `dialer_registry` and
     // `dns_outbound_cell` (one-shot `OnceLock`s on `Tunnel`) always match the
     // newly loaded providers and `type: dns` leaves without stale handles.
-    let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
+    let tunnel = Tunnel::new_with_policy(
+        Arc::clone(&config.dns.resolver_slot),
+        config.direct_policy.clone(),
+    );
     tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
     tunnel.set_dns_outbound_cell(config.provider_dns_cell.clone());
     tunnel.set_mode(config.general.mode);
@@ -508,6 +537,14 @@ async fn apply_patched_yaml(
         config.sub_rules,
         config.dialer_registry,
     );
+    // Wire `dns.respect-rules` so rule-routed DNS upstreams can dial through the live tunnel.
+    if let Some(cell) = &config.dns.respect_rules_cell {
+        meow_tunnel::rules_dialer::publish(
+            cell,
+            &tunnel,
+            config.dns.respect_rules_bootstrap.clone(),
+        );
+    }
     tunnel.spawn_background_tasks();
 
     let (p_sup, r_sup) = if suspended {
@@ -655,8 +692,12 @@ where
     })?;
     report(&status);
 
-    // Dry-run parse & build to validate the configuration completely.
-    let _cfg = meow_config::load_config_from_str(&patched.yaml).await?;
+    // Dry-run parse & build to validate the configuration completely without
+    // clobbering the active profile's global User-Agent.
+    let prev_ua = meow_common::global_ua();
+    let res = meow_config::load_config_from_str(&patched.yaml).await;
+    meow_common::set_global_ua(prev_ua.as_deref());
+    let _cfg = res?;
     Ok(())
 }
 
@@ -985,5 +1026,121 @@ rules:
         load_default().await.unwrap();
         assert_eq!(crate::proxies::query_tunnel_mode_str(), "rule");
         assert!(crate::proxies::query_group("Proxy", "Default").is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_policy_and_v033_kernel_features_load_cleanly() {
+        let _engine_guard = state::TEST_ENGINE_LOCK.lock().await;
+        let yaml = r#"
+mode: rule
+allow-inbound-loopback: true
+disallow-inbound-private: true
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+proxies:
+  - name: anytls-pool
+    type: anytls
+    server: 198.51.100.20
+    port: 443
+    password: secret
+    sni: example.com
+    idle-session-check-interval: 30
+    idle-session-timeout: 30
+    min-idle-session: 1
+    disable-reuse: false
+  - name: wg-dns
+    type: wireguard
+    server: 198.51.100.21
+    port: 51820
+    ip: 10.66.0.2
+    private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    public-key: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+    udp: true
+    remote-dns-resolve: true
+    dns: [10.66.0.1]
+proxy-groups:
+  - name: Auto
+    type: url-test
+    proxies: [anytls-pool, wg-dns]
+    url: http://198.51.100.20:8080/health
+    chain-url: https://www.gstatic.com/generate_204
+    interval: 300
+rules:
+  - MATCH,Auto
+"#;
+        let patched = patch_yaml_str(yaml, Path::new("/tmp/cfa-v033-test"), "{}", "{}").unwrap();
+        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern)
+            .await
+            .unwrap();
+
+        let tunnel = state::current_tunnel().expect("active tunnel");
+        assert!(tunnel.allow_inbound_loopback());
+        assert!(tunnel.disallow_inbound_private());
+        let route = tunnel.route_snapshot();
+        assert!(route.proxies.contains_key("anytls-pool"));
+        assert!(route.proxies.contains_key("wg-dns"));
+        assert_eq!(
+            route.proxies["Auto"].chain_url(),
+            Some("https://www.gstatic.com/generate_204")
+        );
+        // Default User-Agent is preserved across config load and load_default().
+        assert_eq!(
+            meow_common::global_ua().as_deref(),
+            Some(state::default_user_agent().as_str())
+        );
+
+        load_default().await.unwrap();
+        assert_eq!(
+            meow_common::global_ua().as_deref(),
+            Some(state::default_user_agent().as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn respect_rules_and_global_ua_override_wire_correctly() {
+        let _engine_guard = state::TEST_ENGINE_LOCK.lock().await;
+        let yaml = r#"
+mode: rule
+global-ua: CustomUA/1.0
+unified-delay: true
+tcp-concurrent: false
+dns:
+  enable: true
+  respect-rules: true
+  proxy-server-nameserver: [223.5.5.5]
+  default-nameserver: [223.5.5.5]
+  nameserver: [8.8.8.8]
+proxies:
+  - name: demo
+    type: direct
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [demo]
+rules:
+  - MATCH,Proxy
+"#;
+        let patched = patch_yaml_str(yaml, Path::new("/tmp/cfa-respect-rules"), "{}", "{}").unwrap();
+        let cfg = meow_config::load_config_from_str(&patched.yaml).await.unwrap();
+        assert!(
+            cfg.dns.respect_rules_cell.is_some(),
+            "respect-rules: true must produce a respect_rules_cell"
+        );
+
+        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern)
+            .await
+            .unwrap();
+        assert_eq!(meow_common::global_ua().as_deref(), Some("CustomUA/1.0"));
+        assert!(meow_proxy::health::unified_delay());
+        assert!(!meow_common::dial::tcp_concurrent());
+
+        load_default().await.unwrap();
+        assert_eq!(
+            meow_common::global_ua().as_deref(),
+            Some(state::default_user_agent().as_str())
+        );
+        assert!(!meow_proxy::health::unified_delay());
+        assert!(meow_common::dial::tcp_concurrent());
     }
 }
