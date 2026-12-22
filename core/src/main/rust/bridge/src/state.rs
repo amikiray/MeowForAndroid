@@ -173,6 +173,11 @@ pub fn pack_traffic(upload: u64, download: u64) -> i64 {
     ((down_scale_traffic(upload) << 32) | down_scale_traffic(download)) as i64
 }
 
+pub fn default_user_agent() -> String {
+    let version = global().version_name.read();
+    format!("MeowForAndroid/{version} clash.meta (Clash)")
+}
+
 pub fn current_tunnel() -> Option<Tunnel> {
     global().engine.read().as_ref().map(|e| e.tunnel.clone())
 }

@@ -24,6 +24,71 @@ use std::sync::atomic::Ordering;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[cfg(target_os = "android")]
+mod android_compat {
+    use libc::{c_int, c_void, ifaddrs};
+    use std::sync::OnceLock;
+
+    type GetIfAddrsFn = unsafe extern "C" fn(*mut *mut ifaddrs) -> c_int;
+    type FreeIfAddrsFn = unsafe extern "C" fn(*mut ifaddrs);
+
+    struct IfAddrsFns {
+        getifaddrs: Option<GetIfAddrsFn>,
+        freeifaddrs: Option<FreeIfAddrsFn>,
+    }
+
+    fn fns() -> &'static IfAddrsFns {
+        static FNS: OnceLock<IfAddrsFns> = OnceLock::new();
+        FNS.get_or_init(|| unsafe {
+            // Open Bionic's libc.so explicitly so dlsym never resolves back to
+            // our own shim symbol.
+            let handle = libc::dlopen(c"libc.so".as_ptr(), libc::RTLD_LAZY);
+            if handle.is_null() {
+                return IfAddrsFns {
+                    getifaddrs: None,
+                    freeifaddrs: None,
+                };
+            }
+            let get_ptr = libc::dlsym(handle, c"getifaddrs".as_ptr());
+            let free_ptr = libc::dlsym(handle, c"freeifaddrs".as_ptr());
+            if get_ptr.is_null() || free_ptr.is_null() {
+                return IfAddrsFns {
+                    getifaddrs: None,
+                    freeifaddrs: None,
+                };
+            }
+            IfAddrsFns {
+                getifaddrs: Some(std::mem::transmute::<*mut c_void, GetIfAddrsFn>(get_ptr)),
+                freeifaddrs: Some(std::mem::transmute::<*mut c_void, FreeIfAddrsFn>(free_ptr)),
+            }
+        })
+    }
+
+    /// Compatibility shim for Android API 21–23 where Bionic lacks `getifaddrs` /
+    /// `freeifaddrs` (added in API 24 `LIBC_N`). Delegates to Bionic on API 24+
+    /// and returns `ENOSYS` on API 21–23 so `libbridge.so` loads cleanly under
+    /// `minSdk = 21` and `meow_common::HostAddrCache` degrades gracefully.
+    #[no_mangle]
+    pub unsafe extern "C" fn getifaddrs(ifap: *mut *mut ifaddrs) -> c_int {
+        if let Some(f) = fns().getifaddrs {
+            f(ifap)
+        } else {
+            if !ifap.is_null() {
+                *ifap = std::ptr::null_mut();
+            }
+            *libc::__errno() = libc::ENOSYS;
+            -1
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn freeifaddrs(ifa: *mut ifaddrs) {
+        if let Some(f) = fns().freeifaddrs {
+            f(ifa);
+        }
+    }
+}
+
 fn get_string(env: &mut JNIEnv, s: &JString) -> String {
     if s.is_null() {
         return String::new();
@@ -79,7 +144,7 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeInit
     meow_common::home_dir::set_home_dir(home_path);
     // Include MeowForAndroid + clash.meta + Clash tokens so subscription servers return
     // Clash/Mihomo YAML rather than V2Ray base64 or rejection pages.
-    meow_common::set_global_ua(Some(&format!("MeowForAndroid/{version} clash.meta (Clash)")));
+    meow_common::set_global_ua(Some(&state::default_user_agent()));
 
     emit_app_log(
         LogLevel::Info,
@@ -237,11 +302,12 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeStar
     mut env: JNIEnv,
     _thiz: JObject,
     fd: jint,
-    _gateway: JString,
+    gateway: JString,
     _portal: JString,
     dns: JString,
     cb: JObject,
 ) {
+    let gateway_str = get_string(&mut env, &gateway);
     let dns_str = get_string(&mut env, &dns);
     if let Err(e) = protect::install_tun_callback(&env, &cb) {
         if fd >= 0 {
@@ -254,7 +320,7 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeStar
         protect::throw_clash_exception(&mut env, &msg);
         return;
     }
-    if let Err(e) = tun2socks::start(fd, &dns_str) {
+    if let Err(e) = tun2socks::start(fd, &gateway_str, &dns_str) {
         let msg = format!("startTun failed: {e}");
         emit_app_log(LogLevel::Error, format!("[APP] {msg}"));
         protect::clear_tun_callback();

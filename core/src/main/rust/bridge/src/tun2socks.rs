@@ -99,7 +99,37 @@ impl Drop for OwnedFd {
     }
 }
 
-pub fn start(fd: RawFd, dns: &str) -> Result<(), String> {
+/// Canonical IP addresses assigned to the local Android TUN interface
+/// (e.g. `172.19.0.1` from `"172.19.0.1/30"`). Packets originating from these
+/// addresses belong to local Android apps and are marked `Metadata::local_origin`
+/// so `DirectAdapter`'s `allow-inbound-loopback` / `disallow-inbound-private`
+/// guards exempt device-local traffic while still guarding forwarded hotspot clients.
+#[derive(Debug, Clone)]
+struct LocalTunAddrs {
+    addrs: Vec<IpAddr>,
+}
+
+impl LocalTunAddrs {
+    fn parse(gateway: &str) -> Self {
+        let addrs = gateway
+            .split(',')
+            .filter_map(|entry| {
+                let raw = entry.trim().split('/').next()?.trim();
+                raw.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+            })
+            .collect();
+        Self { addrs }
+    }
+
+    fn is_local_origin(&self, src_ip: IpAddr) -> bool {
+        if self.addrs.is_empty() {
+            return true;
+        }
+        self.addrs.contains(&src_ip.to_canonical())
+    }
+}
+
+pub fn start(fd: RawFd, gateway: &str, dns: &str) -> Result<(), String> {
     // Stop any previous session before taking ownership of the new fd.
     stop();
 
@@ -111,6 +141,7 @@ pub fn start(fd: RawFd, dns: &str) -> Result<(), String> {
         return Err(format!("set TUN fd nonblocking failed: {e}"));
     }
 
+    let local_tun = LocalTunAddrs::parse(gateway);
     let dns_rule = DnsHijackRule::parse(dns);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_notify = Arc::new(Notify::new());
@@ -123,7 +154,7 @@ pub fn start(fd: RawFd, dns: &str) -> Result<(), String> {
             LogLevel::Info,
             format!("[APP] TUN started (fd={fd_val}, mtu={TUN_MTU}, dns_hijack={dns_rule:?})"),
         );
-        let result = run_tun(fd_val, dns_rule, Arc::clone(&sf), sn).await;
+        let result = run_tun(fd_val, local_tun, dns_rule, Arc::clone(&sf), sn).await;
         // Close the detached fd only after epoll reader and writer have fully exited.
         drop(owned_fd);
         match result {
@@ -162,7 +193,7 @@ pub fn stop() {
     if tokio::runtime::Handle::try_current().is_ok() {
         return;
     }
-    let _ = state::runtime().block_on(async move {
+    state::runtime().block_on(async move {
         if tokio::time::timeout(TUN_STOP_TIMEOUT, &mut session.task)
             .await
             .is_err()
@@ -216,6 +247,7 @@ impl Drop for FlowTasksGuard {
 
 async fn run_tun(
     fd: RawFd,
+    local_tun: LocalTunAddrs,
     dns_rule: DnsHijackRule,
     stop_flag: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
@@ -287,7 +319,13 @@ async fn run_tun(
                                 track_flow_task(&flow_tasks_lwip, handle);
                                 continue;
                             }
-                            let handle = tokio::spawn(dispatch_tcp(stream, local_addr, remote_addr));
+                            let local_origin = local_tun.is_local_origin(local_addr.ip());
+                            let handle = tokio::spawn(dispatch_tcp(
+                                stream,
+                                local_addr,
+                                remote_addr,
+                                local_origin,
+                            ));
                             track_flow_task(&flow_tasks_lwip, handle);
                         }
                         None => break,
@@ -299,11 +337,12 @@ async fn run_tun(
                             if is_loopback(dst.ip()) {
                                 continue;
                             }
+                            let local_origin = local_tun.is_local_origin(src.ip());
                             let reply_tx = udp_reply_tx_lwip.clone();
                             let readers = Arc::clone(&reply_readers_lwip);
                             let tasks = Arc::clone(&flow_tasks_lwip);
                             let handle = tokio::spawn(dispatch_udp(
-                                payload, src, dst, reply_tx, readers, tasks,
+                                payload, src, dst, local_origin, reply_tx, readers, tasks,
                             ));
                             track_flow_task(&flow_tasks_lwip, handle);
                         }
@@ -559,7 +598,12 @@ async fn handle_tcp_dns(mut stream: lwip::TcpStream) {
     }
 }
 
-async fn dispatch_tcp(stream: lwip::TcpStream, src_addr: SocketAddr, dst_addr: SocketAddr) {
+async fn dispatch_tcp(
+    stream: lwip::TcpStream,
+    src_addr: SocketAddr,
+    dst_addr: SocketAddr,
+    local_origin: bool,
+) {
     let Some(tunnel) = state::current_tunnel() else {
         return;
     };
@@ -571,6 +615,7 @@ async fn dispatch_tcp(stream: lwip::TcpStream, src_addr: SocketAddr, dst_addr: S
         src_port: src_addr.port(),
         dst_ip: Some(dst_addr.ip()),
         dst_port: dst_addr.port(),
+        local_origin,
         ..Default::default()
     };
 
@@ -623,6 +668,7 @@ async fn dispatch_udp(
     payload: Vec<u8>,
     src: SocketAddr,
     dst: SocketAddr,
+    local_origin: bool,
     reply_tx: mpsc::Sender<UdpMsg>,
     reply_readers: ReplyReaders,
     flow_tasks: FlowTasks,
@@ -639,6 +685,7 @@ async fn dispatch_udp(
         src_port: src.port(),
         dst_ip: Some(dst.ip()),
         dst_port: dst.port(),
+        local_origin,
         ..Default::default()
     };
 
@@ -895,6 +942,23 @@ fn internet_checksum(data: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_tun_addrs_matches_gateway_and_canonical_ipv6() {
+        let single = LocalTunAddrs::parse("172.19.0.1/30");
+        assert!(single.is_local_origin("172.19.0.1".parse().unwrap()));
+        assert!(single.is_local_origin("::ffff:172.19.0.1".parse().unwrap()));
+        assert!(!single.is_local_origin("172.19.0.2".parse().unwrap()));
+        assert!(!single.is_local_origin("192.168.43.10".parse().unwrap()));
+
+        let dual = LocalTunAddrs::parse("172.19.0.1/30, fdfe:dcba:9876::1/126");
+        assert!(dual.is_local_origin("172.19.0.1".parse().unwrap()));
+        assert!(dual.is_local_origin("fdfe:dcba:9876::1".parse().unwrap()));
+        assert!(!dual.is_local_origin("fdfe:dcba:9876::2".parse().unwrap()));
+
+        let empty = LocalTunAddrs::parse("");
+        assert!(empty.is_local_origin("172.19.0.1".parse().unwrap()));
+    }
 
     #[test]
     fn dns_hijack_rule_matches_any_or_portal() {
