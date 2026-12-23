@@ -25,34 +25,34 @@ opt-level = 3
 opt-level = 3
 
 [dependencies]
-# meow-rs kernel crates (pinned to Prerelease-Alpha a32fc9b, post-v0.33.1).
+# meow-rs kernel crates (pinned to main c28233c, post-v0.33.2).
 # Deliberately excludes meow-api (Axum/web UI), logbook/traffic-ledger (SQLite),
 # and server-side inbound listeners to minimize .so size and RSS on Android.
-meow-common = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a32fc9b51fd7c6fa314ce67e85cba7adab04a5be" }
-meow-config = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a32fc9b51fd7c6fa314ce67e85cba7adab04a5be", default-features = false, features = [
+meow-common = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99" }
+meow-config = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99", default-features = false, features = [
     "ss", "ss-obfs", "ss-v2ray-plugin", "shadow-tls", "restls", "jls", "gost-plugin",
     "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell",
     "hysteria2", "anytls", "wireguard", "masque", "trusttunnel", "trusttunnel-h3",
     "ech-tls-tunnel", "mux", "kcptun",
     "dns-encrypted", "dns-quic",
 ] }
-meow-dns = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a32fc9b51fd7c6fa314ce67e85cba7adab04a5be", default-features = false, features = [
+meow-dns = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99", default-features = false, features = [
     "dns-server", "encrypted", "doh-h2", "quic-dns",
 ] }
-meow-proxy = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a32fc9b51fd7c6fa314ce67e85cba7adab04a5be", default-features = false, features = [
+meow-proxy = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99", default-features = false, features = [
     "ss", "ss-obfs", "ss-v2ray-plugin", "shadow-tls", "restls", "jls", "gost-plugin",
     "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell",
     "hysteria2", "anytls", "wireguard", "masque", "trusttunnel", "trusttunnel-h3",
     "ech-tls-tunnel", "mux", "kcptun",
     "public-suffix",
 ] }
-meow-rules = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a32fc9b51fd7c6fa314ce67e85cba7adab04a5be" }
-meow-tunnel = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a32fc9b51fd7c6fa314ce67e85cba7adab04a5be" }
-meow-listener = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a32fc9b51fd7c6fa314ce67e85cba7adab04a5be", default-features = false, features = [
+meow-rules = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99" }
+meow-tunnel = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99" }
+meow-listener = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99", default-features = false, features = [
     "listener-http", "listener-socks5", "listener-mixed",
 ] }
-meow-anytls = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a32fc9b51fd7c6fa314ce67e85cba7adab04a5be" }
-lwip = { package = "meow-lwip", git = "https://github.com/meow-rs/meow-rs.git", rev = "a32fc9b51fd7c6fa314ce67e85cba7adab04a5be", features = ["libc-malloc"] }
+meow-anytls = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99" }
+lwip = { package = "meow-lwip", git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99", features = ["libc-malloc"] }
 
 # Async & concurrency
 tokio = { version = "1", features = ["full"] }
@@ -70,7 +70,7 @@ smol_str = "0.3"
 url = "2"
 
 # GeoIP validation for sideload MMDB
-maxminddb = { version = "0.27", features = ["mmap"] }
+maxminddb = { version = "0.31", features = ["mmap"] }
 
 # Logging
 tracing = "0.1"
