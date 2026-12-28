@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: alpha-prerelease
@@ -72,6 +72,7 @@ jobs:
     with:
       ref: ${{ github.sha }}
       version_name: ${{ needs.prepare.outputs.alpha_version }}
+      sign: true
       sign_required: true
       artifact_name: alpha-apks
     secrets: inherit
@@ -80,6 +81,8 @@ jobs:
     name: Update Prerelease-Alpha
     needs: [prepare, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: Prerelease-Alpha

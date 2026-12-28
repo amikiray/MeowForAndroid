@@ -9,7 +9,12 @@ buildscript {
     repositories {
         mavenCentral()
         google()
-        maven("https://raw.githubusercontent.com/MetaCubeX/maven-backup/main/releases")
+        maven("https://raw.githubusercontent.com/MetaCubeX/maven-backup/main/releases") {
+            content {
+                includeGroup("com.github.kr328.kaidl")
+                includeGroup("dev.rikka.rikkax.preference")
+            }
+        }
     }
     dependencies {
         classpath(libs.build.android)
@@ -23,7 +28,12 @@ subprojects {
     repositories {
         mavenCentral()
         google()
-        maven("https://raw.githubusercontent.com/MetaCubeX/maven-backup/main/releases")
+        maven("https://raw.githubusercontent.com/MetaCubeX/maven-backup/main/releases") {
+            content {
+                includeGroup("com.github.kr328.kaidl")
+                includeGroup("dev.rikka.rikkax.preference")
+            }
+        }
     }
 
     val isApp = name == "app"
@@ -153,7 +163,8 @@ tasks.wrapper {
         val sha256 = URL("$distributionUrl.sha256").openStream()
             .use { it.reader().readText().trim() }
 
-        file("gradle/wrapper/gradle-wrapper.properties")
-            .appendText("distributionSha256Sum=$sha256")
+        val propsFile = file("gradle/wrapper/gradle-wrapper.properties")
+        val lines = propsFile.readLines().filterNot { it.startsWith("distributionSha256Sum=") }
+        propsFile.writeText((lines + "distributionSha256Sum=$sha256").joinToString("\n") + "\n")
     }
 }

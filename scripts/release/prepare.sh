@@ -56,9 +56,9 @@ else
     range="${last_tag:+${last_tag}..HEAD}"
     subjects=$(git -C "$REPO_ROOT" log --no-merges --pretty='%s' ${range:+"$range"} 2>/dev/null || true)
     if printf '%s\n' "$subjects" | grep -qiE '^(feat|feature)(\([^)]*\))?!?:|breaking change'; then
-      new_version="${cur_major}.$((cur_minor + 1)).0"
+      new_version="$((10#${cur_major})).$((10#${cur_minor} + 1)).0"
     else
-      new_version="${cur_major}.${cur_minor}.$((cur_patch + 1))"
+      new_version="$((10#${cur_major})).$((10#${cur_minor})).$((10#${cur_patch} + 1))"
     fi
   fi
 fi
@@ -83,14 +83,18 @@ if git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/v${new_version}" >/dev/n
 fi
 
 if [ -n "${VERSION_CODE:-}" ]; then
-  if [[ ! "$VERSION_CODE" =~ ^[0-9]+$ ]]; then
-    echo "error: VERSION_CODE must be a positive integer (got '${VERSION_CODE}')" >&2
+  if [[ ! "$VERSION_CODE" =~ ^[0-9]+$ ]] || [ "$((10#${VERSION_CODE}))" -lt 1 ] || [ "$((10#${VERSION_CODE}))" -gt 2147483647 ]; then
+    echo "error: VERSION_CODE must be an integer in 1..2147483647 (got '${VERSION_CODE}')" >&2
     exit 1
   fi
-  new_code="$VERSION_CODE"
+  new_code="$((10#${VERSION_CODE}))"
 else
-  new_code=$(( new_major * 100000 + new_minor * 1000 + new_patch ))
-  if [ "$new_code" -lt "$current_code" ]; then
+  new_code=$(( 10#${new_major} * 100000 + 10#${new_minor} * 1000 + 10#${new_patch} ))
+  if [ "$new_code" -lt 1 ] || [ "$new_code" -gt 2147483647 ]; then
+    echo "error: computed versionCode ${new_code} is out of Android Int range (1..2147483647)" >&2
+    exit 1
+  fi
+  if [ "$new_code" -lt "$((10#${current_code}))" ]; then
     echo "error: computed versionCode ${new_code} is lower than current ${current_code}; pass VERSION_CODE explicitly if intentional" >&2
     exit 1
   fi

@@ -23,7 +23,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   prepare:
@@ -56,8 +56,8 @@ jobs:
             publish="true"
           fi
 
-          if [[ "$tag" != v* ]]; then
-            echo "::error::Release tag must start with 'v' (got '${tag}')"
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid release tag format (expected vX.Y.Z, got '${tag}')"
             exit 1
           fi
           version="${tag#v}"
@@ -78,7 +78,7 @@ jobs:
       - name: Checkout build.gradle.kts at tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
           sparse-checkout: build.gradle.kts
           sparse-checkout-cone-mode: false
 
@@ -101,7 +101,11 @@ jobs:
           fi
 
           if [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then
-            computed=$(( BASH_REMATCH[1] * 100000 + BASH_REMATCH[2] * 1000 + BASH_REMATCH[3] ))
+            computed=$(( 10#${BASH_REMATCH[1]} * 100000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]} ))
+            if [ "$computed" -lt 1 ] || [ "$computed" -gt 2147483647 ]; then
+              echo "::error::Computed VERSION_CODE ${computed} from tag '${VERSION}' is out of Android Int range (1..2147483647)"
+              exit 1
+            fi
             echo "::warning::build.gradle.kts defaultVersionName (${gradle_version}) differs from tag (${VERSION}); overriding VERSION_CODE=${computed}"
             echo "version_code=${computed}" >> "$GITHUB_OUTPUT"
           else
@@ -113,9 +117,10 @@ jobs:
     needs: prepare
     uses: ./.github/workflows/build.yml
     with:
-      ref: ${{ needs.prepare.outputs.tag }}
+      ref: refs/tags/${{ needs.prepare.outputs.tag }}
       version_name: ${{ needs.prepare.outputs.version }}
       version_code: ${{ needs.prepare.outputs.version_code }}
+      sign: ${{ needs.prepare.outputs.publish == 'true' }}
       sign_required: ${{ needs.prepare.outputs.publish == 'true' }}
       artifact_name: release-apks
     secrets: inherit
@@ -125,6 +130,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: [prepare, build]
     if: needs.prepare.outputs.publish == 'true'
+    permissions:
+      contents: write
     env:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
