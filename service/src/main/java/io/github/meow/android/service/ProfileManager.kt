@@ -57,52 +57,56 @@ class ProfileManager(private val context: Context) : IProfileManager,
     }
 
     override suspend fun clone(uuid: UUID): UUID {
-        val newUUID = generateProfileUUID()
+        return ProfileProcessor.withProfileLock {
+            val newUUID = generateProfileUUID()
 
-        val imported = ImportedDao().queryByUUID(uuid)
-            ?: throw FileNotFoundException("profile $uuid not found")
-
-        val pending = Pending(
-            uuid = newUUID,
-            name = imported.name,
-            type = Profile.Type.File,
-            source = imported.source,
-            interval = imported.interval,
-        )
-
-        cloneImportedFiles(uuid, newUUID)
-
-        PendingDao().insert(pending)
-
-        return newUUID
-    }
-
-    override suspend fun patch(uuid: UUID, name: String, source: String, interval: Long) {
-        val pending = PendingDao().queryByUUID(uuid)
-
-        if (pending == null) {
             val imported = ImportedDao().queryByUUID(uuid)
                 ?: throw FileNotFoundException("profile $uuid not found")
 
-            cloneImportedFiles(uuid)
+            val pending = Pending(
+                uuid = newUUID,
+                name = imported.name,
+                type = Profile.Type.File,
+                source = imported.source,
+                interval = imported.interval,
+            )
 
-            PendingDao().insert(
-                Pending(
-                    uuid = imported.uuid,
-                    name = name,
-                    type = imported.type,
-                    source = source,
-                    interval = interval,
+            cloneImportedFiles(uuid, newUUID)
+
+            PendingDao().insert(pending)
+
+            newUUID
+        }
+    }
+
+    override suspend fun patch(uuid: UUID, name: String, source: String, interval: Long) {
+        ProfileProcessor.withProfileLock {
+            val pending = PendingDao().queryByUUID(uuid)
+
+            if (pending == null) {
+                val imported = ImportedDao().queryByUUID(uuid)
+                    ?: throw FileNotFoundException("profile $uuid not found")
+
+                cloneImportedFiles(uuid)
+
+                PendingDao().insert(
+                    Pending(
+                        uuid = imported.uuid,
+                        name = name,
+                        type = imported.type,
+                        source = source,
+                        interval = interval,
+                    )
                 )
-            )
-        } else {
-            val newPending = pending.copy(
-                name = name,
-                source = source,
-                interval = interval
-            )
+            } else {
+                val newPending = pending.copy(
+                    name = name,
+                    source = source,
+                    interval = interval
+                )
 
-            PendingDao().update(newPending)
+                PendingDao().update(newPending)
+            }
         }
     }
 

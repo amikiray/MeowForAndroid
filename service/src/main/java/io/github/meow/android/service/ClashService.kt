@@ -33,9 +33,9 @@ class ClashService : BaseService() {
     }) {
         val store = ServiceStore(self)
 
-        val config = install(ConfigurationModule(self))
-        val network = install(NetworkObserveModule(self))
         val sideload = install(SideloadDatabaseModule(self))
+        val config = install(ConfigurationModule(self, awaitDependencies = sideload::awaitInitial))
+        val network = install(NetworkObserveModule(self))
 
         if (store.dynamicNotification)
             install(DynamicNotificationModule(self))
@@ -85,9 +85,9 @@ class ClashService : BaseService() {
         super.onCreate()
 
         StaticNotificationModule.createNotificationChannel(this)
-        StaticNotificationModule.notifyLoadingNotification(this)
 
         if (StatusProvider.serviceRunning) {
+            StaticNotificationModule.notifyLoadingNotification(this, R.id.nf_clash_duplicate)
             Log.w("ClashService already running; stopping duplicate instance")
             if (!StatusProvider.serviceStopping) {
                 sendClashStarted()
@@ -96,6 +96,8 @@ class ClashService : BaseService() {
             stopSelf()
             return
         }
+
+        StaticNotificationModule.notifyLoadingNotification(this)
 
         close.register()
 
@@ -114,7 +116,7 @@ class ClashService : BaseService() {
             return START_NOT_STICKY
         }
 
-        if (close.isClosed) {
+        if (runtimeTerminated || StatusProvider.serviceStopping || close.isClosed) {
             if (runtimeTerminated) {
                 stopSelf()
             }

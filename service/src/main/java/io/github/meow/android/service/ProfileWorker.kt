@@ -18,14 +18,17 @@ import io.github.meow.android.common.util.setUUID
 import io.github.meow.android.common.util.uuid
 import io.github.meow.android.service.data.ImportedDao
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import java.util.*
 import java.util.concurrent.TimeUnit
 
 class ProfileWorker : BaseService() {
+    private data class Command(val startId: Int, val intent: Intent?)
+
     private val service: ProfileWorker
         get() = this
 
-    private val jobs = mutableListOf<Job>()
+    private val commands = Channel<Command>(Channel.UNLIMITED)
 
     override fun onCreate() {
         super.onCreate()
@@ -34,14 +37,31 @@ class ProfileWorker : BaseService() {
 
         foreground()
 
-        launch {
-            delay(TimeUnit.SECONDS.toMillis(10))
-
-            while (true) {
-                jobs.removeFirstOrNull()?.join() ?: break
+        launch(Dispatchers.IO) {
+            var lastStartId = -1
+            while (isActive) {
+                val cmd = withTimeoutOrNull(TimeUnit.SECONDS.toMillis(10)) {
+                    commands.receive()
+                }
+                if (cmd == null) {
+                    if (lastStartId >= 0) {
+                        if (stopSelfResult(lastStartId)) break
+                    } else {
+                        stopSelf()
+                        break
+                    }
+                    continue
+                }
+                lastStartId = cmd.startId
+                when (cmd.intent?.action) {
+                    Intents.ACTION_PROFILE_REQUEST_UPDATE -> {
+                        cmd.intent.uuid?.also { run(it) }
+                    }
+                    Intents.ACTION_PROFILE_SCHEDULE_UPDATES -> {
+                        ProfileReceiver.rescheduleAll(service)
+                    }
+                }
             }
-
-            stopSelf()
         }
     }
 
@@ -54,32 +74,14 @@ class ProfileWorker : BaseService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
 
-        when (intent?.action) {
-            Intents.ACTION_PROFILE_REQUEST_UPDATE -> {
-                intent.uuid?.also {
-                    val job = launch {
-                        run(it)
-                    }
-
-                    jobs.add(job)
-                }
-            }
-            Intents.ACTION_PROFILE_SCHEDULE_UPDATES -> {
-                val job = launch {
-                    ProfileReceiver.rescheduleAll(service)
-
-                    delay(TimeUnit.SECONDS.toMillis(30))
-                }
-
-                jobs.add(job)
-            }
-        }
+        commands.trySend(Command(startId, intent))
 
         return START_NOT_STICKY
     }
 
     private suspend fun run(uuid: UUID) {
         val imported = ImportedDao().queryByUUID(uuid) ?: return
+        var succeeded = false
 
         try {
             processing(imported.name) {
@@ -87,10 +89,19 @@ class ProfileWorker : BaseService() {
             }
 
             completed(imported.uuid, imported.name)
-
-            ProfileReceiver.scheduleNext(this, imported)
+            succeeded = true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             failed(imported.uuid, imported.name, e.message ?: "Unknown")
+        } finally {
+            withContext(NonCancellable) {
+                if (succeeded) {
+                    ProfileReceiver.scheduleNext(this@ProfileWorker, imported)
+                } else {
+                    ProfileReceiver.scheduleRetry(this@ProfileWorker, imported)
+                }
+            }
         }
     }
 

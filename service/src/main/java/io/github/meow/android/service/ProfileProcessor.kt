@@ -19,6 +19,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
 import java.util.*
 import java.util.concurrent.TimeUnit
 
@@ -26,68 +28,115 @@ object ProfileProcessor {
     private val profileLock = Mutex()
     private val processLock = Mutex()
 
+    suspend fun <T> withProfileLock(block: suspend () -> T): T {
+        return profileLock.withLock { block() }
+    }
+
+    /**
+     * Atomically replaces [target] with a copy of [source] via sibling staging
+     * and backup directories so a crash or ENOSPC mid-copy never destroys a
+     * previously valid imported profile.
+     */
+    private fun replaceDirectoryAtomically(source: File, target: File) {
+        val parent = target.parentFile ?: throw IOException("missing parent for ${target.path}")
+        parent.mkdirs()
+
+        val staged = File(parent, "${target.name}.new")
+        val backup = File(parent, "${target.name}.old")
+
+        staged.deleteRecursively()
+        backup.deleteRecursively()
+
+        try {
+            if (!source.copyRecursively(staged, overwrite = true)) {
+                throw IOException("failed to stage profile directory ${target.name}")
+            }
+
+            val hadTarget = target.exists()
+            if (hadTarget && !target.renameTo(backup)) {
+                throw IOException("failed to back up existing profile directory ${target.name}")
+            }
+
+            if (!staged.renameTo(target)) {
+                if (hadTarget) {
+                    backup.renameTo(target)
+                }
+                throw IOException("failed to commit profile directory ${target.name}")
+            }
+
+            backup.deleteRecursively()
+        } catch (e: Exception) {
+            staged.deleteRecursively()
+            throw e
+        }
+    }
+
     suspend fun apply(context: Context, uuid: UUID, callback: IFetchObserver? = null) {
         withContext(NonCancellable) {
             processLock.withLock {
-                val snapshot = profileLock.withLock {
-                    val pending = PendingDao().queryByUUID(uuid)
-                        ?: throw IllegalArgumentException("profile $uuid not found")
+                try {
+                    val snapshot = profileLock.withLock {
+                        val pending = PendingDao().queryByUUID(uuid)
+                            ?: throw IllegalArgumentException("profile $uuid not found")
 
-                    pending.enforceFieldValid()
+                        pending.enforceFieldValid()
 
-                    context.processingDir.deleteRecursively()
-                    context.processingDir.mkdirs()
+                        context.processingDir.deleteRecursively()
+                        context.processingDir.mkdirs()
 
-                    context.pendingDir.resolve(pending.uuid.toString())
-                        .copyRecursively(context.processingDir, overwrite = true)
+                        context.pendingDir.resolve(pending.uuid.toString())
+                            .copyRecursively(context.processingDir, overwrite = true)
 
-                    pending
-                }
-
-                val force = snapshot.type != Profile.Type.File
-                var cb = callback
-
-                Clash.fetchAndValid(context.processingDir, snapshot.source, force) {
-                    try {
-                        cb?.updateStatus(it)
-                    } catch (e: Exception) {
-                        cb = null
-
-                        Log.w("Report fetch status: $e", e)
+                        pending
                     }
-                }.await()
 
-                profileLock.withLock {
-                    if (PendingDao().queryByUUID(snapshot.uuid) == snapshot) {
-                        context.importedDir.resolve(snapshot.uuid.toString())
-                            .deleteRecursively()
-                        context.processingDir
-                            .copyRecursively(context.importedDir.resolve(snapshot.uuid.toString()))
+                    val force = snapshot.type != Profile.Type.File
+                    var cb = callback
 
-                        val old = ImportedDao().queryByUUID(snapshot.uuid)
+                    Clash.fetchAndValid(context.processingDir, snapshot.source, force) {
+                        try {
+                            cb?.updateStatus(it)
+                        } catch (e: Exception) {
+                            cb = null
 
-                        val new = Imported(
-                            snapshot.uuid,
-                            snapshot.name,
-                            snapshot.type,
-                            snapshot.source,
-                            snapshot.interval,
-                            old?.createdAt ?: System.currentTimeMillis()
-                        )
-
-                        if (old != null) {
-                            ImportedDao().update(new)
-                        } else {
-                            ImportedDao().insert(new)
+                            Log.w("Report fetch status: $e", e)
                         }
+                    }.await()
 
-                        PendingDao().remove(snapshot.uuid)
+                    profileLock.withLock {
+                        if (PendingDao().queryByUUID(snapshot.uuid) == snapshot) {
+                            replaceDirectoryAtomically(
+                                context.processingDir,
+                                context.importedDir.resolve(snapshot.uuid.toString())
+                            )
 
-                        context.pendingDir.resolve(snapshot.uuid.toString())
-                            .deleteRecursively()
+                            val old = ImportedDao().queryByUUID(snapshot.uuid)
 
-                        context.sendProfileChanged(snapshot.uuid)
+                            val new = Imported(
+                                snapshot.uuid,
+                                snapshot.name,
+                                snapshot.type,
+                                snapshot.source,
+                                snapshot.interval,
+                                old?.createdAt ?: System.currentTimeMillis()
+                            )
+
+                            if (old != null) {
+                                ImportedDao().update(new)
+                            } else {
+                                ImportedDao().insert(new)
+                            }
+
+                            PendingDao().remove(snapshot.uuid)
+
+                            context.pendingDir.resolve(snapshot.uuid.toString())
+                                .deleteRecursively()
+
+                            context.sendProfileChanged(snapshot.uuid)
+                        }
                     }
+                } finally {
+                    context.processingDir.deleteRecursively()
                 }
             }
         }
@@ -96,39 +145,44 @@ object ProfileProcessor {
     suspend fun update(context: Context, uuid: UUID, callback: IFetchObserver?) {
         withContext(NonCancellable) {
             processLock.withLock {
-                val snapshot = profileLock.withLock {
-                    val imported = ImportedDao().queryByUUID(uuid)
-                        ?: throw IllegalArgumentException("profile $uuid not found")
+                try {
+                    val snapshot = profileLock.withLock {
+                        val imported = ImportedDao().queryByUUID(uuid)
+                            ?: throw IllegalArgumentException("profile $uuid not found")
 
+                        context.processingDir.deleteRecursively()
+                        context.processingDir.mkdirs()
+
+                        context.importedDir.resolve(imported.uuid.toString())
+                            .copyRecursively(context.processingDir, overwrite = true)
+
+                        imported
+                    }
+
+                    var cb = callback
+
+                    Clash.fetchAndValid(context.processingDir, snapshot.source, true) {
+                        try {
+                            cb?.updateStatus(it)
+                        } catch (e: Exception) {
+                            cb = null
+
+                            Log.w("Report fetch status: $e", e)
+                        }
+                    }.await()
+
+                    profileLock.withLock {
+                        if (ImportedDao().exists(snapshot.uuid)) {
+                            replaceDirectoryAtomically(
+                                context.processingDir,
+                                context.importedDir.resolve(snapshot.uuid.toString())
+                            )
+
+                            context.sendProfileChanged(snapshot.uuid)
+                        }
+                    }
+                } finally {
                     context.processingDir.deleteRecursively()
-                    context.processingDir.mkdirs()
-
-                    context.importedDir.resolve(imported.uuid.toString())
-                        .copyRecursively(context.processingDir, overwrite = true)
-
-                    imported
-                }
-
-                var cb = callback
-
-                Clash.fetchAndValid(context.processingDir, snapshot.source, true) {
-                    try {
-                        cb?.updateStatus(it)
-                    } catch (e: Exception) {
-                        cb = null
-
-                        Log.w("Report fetch status: $e", e)
-                    }
-                }.await()
-
-                profileLock.withLock {
-                    if (ImportedDao().exists(snapshot.uuid)) {
-                        context.importedDir.resolve(snapshot.uuid.toString()).deleteRecursively()
-                        context.processingDir
-                            .copyRecursively(context.importedDir.resolve(snapshot.uuid.toString()))
-
-                        context.sendProfileChanged(snapshot.uuid)
-                    }
                 }
             }
         }
@@ -139,6 +193,11 @@ object ProfileProcessor {
             profileLock.withLock {
                 ImportedDao().remove(uuid)
                 PendingDao().remove(uuid)
+
+                val store = ServiceStore(context)
+                if (store.activeProfile == uuid) {
+                    store.activeProfile = null
+                }
 
                 val pending = context.pendingDir.resolve(uuid.toString())
                 val imported = context.importedDir.resolve(uuid.toString())
@@ -183,7 +242,10 @@ object ProfileProcessor {
                 throw IllegalArgumentException("Empty name")
             source.isEmpty() && type != Profile.Type.File ->
                 throw IllegalArgumentException("Invalid url")
-            source.isNotEmpty() && scheme != "https" && scheme != "http" && scheme != "content" ->
+            source.isNotEmpty() && when (type) {
+                Profile.Type.External -> scheme != "content" && scheme != "https" && scheme != "http"
+                else -> scheme != "https" && scheme != "http"
+            } ->
                 throw IllegalArgumentException("Unsupported url $source")
             interval != 0L && TimeUnit.MILLISECONDS.toMinutes(interval) < 15 ->
                 throw IllegalArgumentException("Invalid interval")

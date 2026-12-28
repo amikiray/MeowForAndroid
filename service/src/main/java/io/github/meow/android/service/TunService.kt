@@ -43,9 +43,9 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
         val store = ServiceStore(self)
 
         val tun = install(TunModule(self))
-        val config = install(ConfigurationModule(self))
-        val network = install(NetworkObserveModule(self))
         val sideload = install(SideloadDatabaseModule(self))
+        val config = install(ConfigurationModule(self, awaitDependencies = sideload::awaitInitial))
+        val network = install(NetworkObserveModule(self))
 
         if (store.dynamicNotification)
             install(DynamicNotificationModule(self))
@@ -62,10 +62,35 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
                     throw NullPointerException("No profile selected")
                 }
 
-                tun.open()
+                // Wait for initial sideload GeoIP + profile load before opening TUN so
+                // early packets are not leaked DIRECT against the empty default config.
+                val ready = select<Boolean> {
+                    config.initialLoaded.onAwait {
+                        true
+                    }
+                    close.onEvent {
+                        false
+                    }
+                    revoked.onReceive { msg ->
+                        reason = msg
+                        false
+                    }
+                    config.onEvent {
+                        reason = it.message
+                        false
+                    }
+                    sideload.onEvent {
+                        reason = it.message
+                        false
+                    }
+                }
+
+                if (ready && !close.isClosed && !revokedRequested) {
+                    tun.open()
+                }
             }
 
-            while (isActive && !close.isClosed && !revokedRequested) {
+            while (isActive && !close.isClosed && !revokedRequested && reason == null) {
                 val quit = select<Boolean> {
                     close.onEvent {
                         true
@@ -117,11 +142,13 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
         super.onCreate()
 
         // Always enter foreground before any early stopSelf() so Android 12+/14
-        // never throws ForegroundServiceDidNotStartInTimeException.
+        // never throws ForegroundServiceDidNotStartInTimeException. Use a separate
+        // notification ID on duplicate startup so the active service's notification
+        // is neither overwritten nor removed.
         StaticNotificationModule.createNotificationChannel(this)
-        StaticNotificationModule.notifyLoadingNotification(this)
 
         if (StatusProvider.serviceRunning) {
+            StaticNotificationModule.notifyLoadingNotification(this, R.id.nf_clash_duplicate)
             Log.w("TunService already running; stopping duplicate instance")
             if (!StatusProvider.serviceStopping) {
                 sendClashStarted()
@@ -130,6 +157,8 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
             stopSelf()
             return
         }
+
+        StaticNotificationModule.notifyLoadingNotification(this)
 
         close.register()
 
@@ -149,7 +178,7 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(Dispatchers.De
             return START_NOT_STICKY
         }
 
-        if (close.isClosed || revokedRequested) {
+        if (runtimeTerminated || StatusProvider.serviceStopping || close.isClosed || revokedRequested) {
             if (runtimeTerminated) {
                 stopSelf()
             }

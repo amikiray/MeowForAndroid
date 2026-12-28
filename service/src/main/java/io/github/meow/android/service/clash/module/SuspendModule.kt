@@ -12,14 +12,16 @@ import kotlinx.coroutines.withContext
 
 class SuspendModule(service: Service) : Module<Unit>(service) {
     override suspend fun run() {
-        val interactive = service.getSystemService<PowerManager>()?.isInteractive ?: true
-
-        Clash.suspendCore(!interactive)
-
+        // Register receiver before reading initial interactive state so transitions
+        // happening during startup are never missed.
         val screenToggle = receiveBroadcast(false, Channel.CONFLATED) {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
         }
+
+        val interactive = service.getSystemService<PowerManager>()?.isInteractive ?: true
+
+        Clash.suspendCore(!interactive)
 
         try {
             while (true) {

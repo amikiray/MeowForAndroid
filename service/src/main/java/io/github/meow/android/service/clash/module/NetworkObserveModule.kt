@@ -6,19 +6,26 @@ import android.os.Build
 import androidx.core.content.getSystemService
 import io.github.meow.android.common.log.Log
 import io.github.meow.android.core.Clash
-import io.github.meow.android.service.util.resolvePrimaryDns
+import io.github.meow.android.service.util.resolveDnsServers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 class NetworkObserveModule(service: Service) : Module<Network?>(service) {
-    private data class Action(val type: Type, val network: Network) {
-        enum class Type { Available, Lost, Changed }
+    private data class Action(
+        val type: Type,
+        val network: Network,
+        val linkProperties: LinkProperties? = null,
+        val score: Int? = null,
+    ) {
+        enum class Type { Available, Lost, Changed, CapabilitiesChanged }
     }
 
     private val connectivity = service.getSystemService<ConnectivityManager>()!!
     private val actions = Channel<Action>(Channel.UNLIMITED)
+    private val lastScores = ConcurrentHashMap<Network, Int>()
     private val request = NetworkRequest.Builder().apply {
         addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
         addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -30,12 +37,35 @@ class NetworkObserveModule(service: Service) : Module<Network?>(service) {
         }
 
         override fun onLost(network: Network) {
+            lastScores.remove(network)
             actions.trySendBlocking(Action(Action.Type.Lost, network))
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            actions.trySendBlocking(Action(Action.Type.Changed, network))
+            actions.trySendBlocking(Action(Action.Type.Changed, network, linkProperties = linkProperties))
         }
+
+        override fun onCapabilitiesChanged(
+            network: Network,
+            networkCapabilities: NetworkCapabilities,
+        ) {
+            val score = scoreOf(networkCapabilities)
+            if (lastScores.put(network, score) != score) {
+                actions.trySendBlocking(
+                    Action(Action.Type.CapabilitiesChanged, network, score = score)
+                )
+            }
+        }
+    }
+
+    private fun scoreOf(cap: NetworkCapabilities?): Int {
+        if (cap == null) return -1
+        val transportIdx = TRANSPORT_PRIORITY.indexOfFirst { cap.hasTransport(it) }
+        val validatedBonus =
+            if (Build.VERSION.SDK_INT >= 23 &&
+                cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            ) 100 else 0
+        return validatedBonus + transportIdx
     }
 
     override suspend fun run() {
@@ -49,6 +79,11 @@ class NetworkObserveModule(service: Service) : Module<Network?>(service) {
 
         try {
             val networks = mutableSetOf<Network>()
+            val linkProps = mutableMapOf<Network, LinkProperties>()
+            val scores = mutableMapOf<Network, Int>()
+            var lastDns: List<String>? = null
+            var lastDefaultNetwork: Network? = null
+            var hasEmittedDefault = false
 
             while (true) {
                 val action = actions.receive()
@@ -56,37 +91,57 @@ class NetworkObserveModule(service: Service) : Module<Network?>(service) {
                 val resolveDefault = when (action.type) {
                     Action.Type.Available -> {
                         networks.add(action.network)
-
+                        connectivity.getLinkProperties(action.network)?.let {
+                            linkProps[action.network] = it
+                        }
+                        scores[action.network] = lastScores[action.network]
+                            ?: scoreOf(connectivity.getNetworkCapabilities(action.network))
                         true
                     }
                     Action.Type.Lost -> {
                         networks.remove(action.network)
-
+                        linkProps.remove(action.network)
+                        scores.remove(action.network)
                         true
                     }
                     Action.Type.Changed -> {
+                        if (action.network in networks && action.linkProperties != null) {
+                            linkProps[action.network] = action.linkProperties
+                        }
                         false
                     }
-                }
-
-                val dns = networks.mapNotNull {
-                    connectivity.resolvePrimaryDns(it)
-                }
-
-                Clash.notifyDnsChanged(dns)
-
-                Log.d("DNS: $dns")
-
-                if (resolveDefault) {
-                    val network = networks.maxByOrNull { net ->
-                        connectivity.getNetworkCapabilities(net)?.let { cap ->
-                            TRANSPORT_PRIORITY.indexOfFirst { cap.hasTransport(it) }
-                        } ?: -1
+                    Action.Type.CapabilitiesChanged -> {
+                        if (action.network in networks && action.score != null) {
+                            scores[action.network] = action.score
+                            true
+                        } else {
+                            false
+                        }
                     }
+                }
 
-                    enqueueEvent(network)
+                // Order networks by validated status & transport priority so active Wi-Fi/Ethernet
+                // DNS servers precede secondary/carrier networks, and drop unscoped link-local IPv6.
+                val sortedNetworks = networks.sortedByDescending { net ->
+                    scores[net] ?: scoreOf(connectivity.getNetworkCapabilities(net))
+                }
+                val defaultNetwork = sortedNetworks.firstOrNull()
+                val dns = sortedNetworks.flatMap { net ->
+                    linkProps[net]?.resolveDnsServers() ?: connectivity.resolveDnsServers(net)
+                }.distinct()
 
-                    Log.d("Network: $network of $networks")
+                val defaultChanged = resolveDefault && (!hasEmittedDefault || defaultNetwork != lastDefaultNetwork)
+                if (dns != lastDns || defaultChanged) {
+                    lastDns = dns
+                    Clash.notifyDnsChanged(dns)
+                    Log.d("DNS: $dns")
+                }
+
+                if (defaultChanged) {
+                    hasEmittedDefault = true
+                    lastDefaultNetwork = defaultNetwork
+                    enqueueEvent(defaultNetwork)
+                    Log.d("Network: $defaultNetwork of $networks")
                 }
             }
         } finally {

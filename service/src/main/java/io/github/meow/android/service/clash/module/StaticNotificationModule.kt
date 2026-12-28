@@ -33,22 +33,27 @@ class StaticNotificationModule(service: Service) : Module<Unit>(service) {
             )
         )
 
+    private fun postProfileNotification(profileName: String) {
+        val notification = builder
+            .setContentTitle(profileName)
+            .setContentText(service.getText(R.string.running))
+            .build()
+
+        service.startForegroundCompat(R.id.nf_clash_status, notification)
+    }
+
     override suspend fun run() {
         val loaded = receiveBroadcast(capacity = Channel.CONFLATED) {
             addAction(Intents.ACTION_PROFILE_LOADED)
         }
 
+        // Seed immediately if ConfigurationModule already loaded before this receiver attached.
+        StatusProvider.currentProfile?.let(::postProfileNotification)
+
         while (true) {
             loaded.receive()
 
-            val profileName = StatusProvider.currentProfile ?: "Not selected"
-
-            val notification = builder
-                .setContentTitle(profileName)
-                .setContentText(service.getText(R.string.running))
-                .build()
-
-            service.startForegroundCompat(R.id.nf_clash_status, notification)
+            postProfileNotification(StatusProvider.currentProfile ?: "Not selected")
         }
     }
 
@@ -64,7 +69,7 @@ class StaticNotificationModule(service: Service) : Module<Unit>(service) {
             )
         }
 
-        fun notifyLoadingNotification(service: Service) {
+        fun notifyLoadingNotification(service: Service, notificationId: Int = R.id.nf_clash_status) {
             val notification =
                 NotificationCompat.Builder(service, CHANNEL_ID)
                     .setSmallIcon(R.drawable.ic_logo_service)
@@ -75,7 +80,7 @@ class StaticNotificationModule(service: Service) : Module<Unit>(service) {
                     .setContentTitle(service.getText(R.string.loading))
                     .build()
 
-            service.startForegroundCompat(R.id.nf_clash_status, notification)
+            service.startForegroundCompat(notificationId, notification)
         }
     }
 }

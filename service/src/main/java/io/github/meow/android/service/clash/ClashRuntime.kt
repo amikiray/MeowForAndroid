@@ -32,8 +32,13 @@ fun CoroutineScope.clashRuntime(
                         Clash.reset()
                         Clash.clearOverride(Clash.OverrideSlot.Session)
 
-                        val moduleJob = Job(coroutineContext[Job])
-                        val moduleScope = CoroutineScope(coroutineContext + moduleJob)
+                        val moduleJob = SupervisorJob(coroutineContext[Job])
+                        val moduleExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+                            Log.e("ClashRuntime module error: ${throwable.message}", throwable)
+                        }
+                        val moduleScope = CoroutineScope(
+                            coroutineContext + moduleJob + moduleExceptionHandler
+                        )
 
                         try {
                             val scope = object : ClashRuntimeScope {

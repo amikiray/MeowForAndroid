@@ -5,6 +5,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.getSystemService
 import io.github.meow.android.common.compat.getColorCompat
 import io.github.meow.android.common.compat.pendingIntentFlags
@@ -47,7 +48,7 @@ class DynamicNotificationModule(service: Service) : Module<Unit>(service) {
             )
         )
 
-    private fun update() {
+    private fun update(asForeground: Boolean = false) {
         val now = Clash.queryTrafficNow()
         val total = Clash.queryTrafficTotal()
 
@@ -71,12 +72,16 @@ class DynamicNotificationModule(service: Service) : Module<Unit>(service) {
             )
             .build()
 
-        service.startForegroundCompat(R.id.nf_clash_status, notification)
+        if (asForeground) {
+            service.startForegroundCompat(R.id.nf_clash_status, notification)
+        } else {
+            runCatching {
+                NotificationManagerCompat.from(service).notify(R.id.nf_clash_status, notification)
+            }
+        }
     }
 
     override suspend fun run() = coroutineScope {
-        var shouldUpdate = service.getSystemService<PowerManager>()?.isInteractive ?: true
-
         val screenToggle = receiveBroadcast(false, Channel.CONFLATED) {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -84,6 +89,14 @@ class DynamicNotificationModule(service: Service) : Module<Unit>(service) {
 
         val profileLoaded = receiveBroadcast(capacity = Channel.CONFLATED) {
             addAction(Intents.ACTION_PROFILE_LOADED)
+        }
+
+        var shouldUpdate = service.getSystemService<PowerManager>()?.isInteractive ?: true
+
+        // Seed title in case ConfigurationModule finished loading before this receiver attached.
+        StatusProvider.currentProfile?.let {
+            builder.setContentTitle(it)
+            update(asForeground = true)
         }
 
         val ticker = ticker(TimeUnit.SECONDS.toMillis(1))
@@ -100,6 +113,7 @@ class DynamicNotificationModule(service: Service) : Module<Unit>(service) {
                 }
                 profileLoaded.onReceive {
                     builder.setContentTitle(StatusProvider.currentProfile ?: "Not selected")
+                    update(asForeground = true)
                 }
                 if (shouldUpdate) {
                     ticker.onReceive {
