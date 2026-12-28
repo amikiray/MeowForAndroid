@@ -15,7 +15,8 @@ interface NullableTextAdapter<T> {
             override fun to(text: String?): Int? {
                 if (text == null) return null
 
-                return text.toIntOrNull() ?: 0
+                val parsed = text.trim().toIntOrNull() ?: return 0
+                return parsed.coerceIn(0, 65535)
             }
         }
 

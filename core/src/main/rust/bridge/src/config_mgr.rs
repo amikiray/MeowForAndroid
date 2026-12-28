@@ -7,10 +7,11 @@ use crate::protect;
 use crate::state::{self, ActiveEngine};
 use anyhow::{anyhow, Context, Result};
 use dashmap::DashMap;
-use fancy_regex::Regex;
+use fancy_regex::{Regex, RegexBuilder};
 use meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor;
 use meow_config::rule_provider::ProviderType;
 use meow_config::rule_provider_refresh::RefreshSupervisor as RuleProviderRefreshSupervisor;
+use meow_listener::SnifferRuntime;
 use meow_tunnel::Tunnel;
 use parking_lot::RwLock;
 use serde::Serialize;
@@ -19,9 +20,22 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::FromRawFd;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use url::Url;
+
+const MAX_CONTENT_BYTES: u64 = 32 * 1024 * 1024;
+const PROVIDER_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const PROVIDER_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+const SUBTITLE_REGEX_BACKTRACK_LIMIT: usize = 10_000;
+const SUBTITLE_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+
+/// Serializes engine load/reset transitions and dry-run config validation so
+/// process-global kernel state (`global_ua`, listeners, `ActiveEngine`) cannot
+/// be interleaved or overwritten by an older load completing out of order.
+static ENGINE_LIFECYCLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const DEFAULT_PERSIST_OVERRIDE: &str =
     r#"{"dns":{"enable": false}, "redir-port": 0, "tproxy-port": 0}"#;
@@ -99,14 +113,39 @@ pub fn read_override(slot: OverrideSlot) -> String {
     }
 }
 
+fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = dest.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 pub fn write_override(slot: OverrideSlot, content: &str) {
     match slot {
         OverrideSlot::Persist => {
             let path = override_persist_path();
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
+            if let Err(e) = write_file_atomic(&path, content.as_bytes()) {
+                emit_app_log(
+                    LogLevel::Warning,
+                    format!("[APP] Failed to write persist override: {e}"),
+                );
             }
-            let _ = fs::write(path, content);
         }
         OverrideSlot::Session => {
             *state::global().session_override.write() = content.to_string();
@@ -125,18 +164,36 @@ pub fn clear_override(slot: OverrideSlot) {
     }
 }
 
+/// Keys whose override value represents a full user-supplied map (empty `{}` clears
+/// the profile's map; non-empty replaces it rather than unioning with profile entries).
+fn is_replace_map_key(path: &[&str], key: &str) -> bool {
+    (path.is_empty() && key == "hosts") || (path == ["dns"] && key == "nameserver-policy")
+}
+
 /// Deep-merge JSON override object `patch` onto `base` (skipping `null` fields,
 /// matching ClashForAndroid's `ConfigurationOverride` partial serialization).
+/// Atomic map overrides (`hosts`, `dns.nameserver-policy`) replace rather than merge.
 pub fn deep_merge_override(base: &mut Value, patch: &Value) {
+    deep_merge_override_at(base, patch, &[]);
+}
+
+fn deep_merge_override_at(base: &mut Value, patch: &Value, path: &[&str]) {
     match (base, patch) {
         (Value::Object(base_map), Value::Object(patch_map)) => {
             for (k, v) in patch_map {
                 if v.is_null() {
                     continue;
                 }
+                if is_replace_map_key(path, k) && v.is_object() {
+                    base_map.insert(k.clone(), v.clone());
+                    continue;
+                }
                 match (base_map.get_mut(k), v) {
                     (Some(existing @ Value::Object(_)), Value::Object(_)) => {
-                        deep_merge_override(existing, v);
+                        let mut next_path = Vec::with_capacity(path.len() + 1);
+                        next_path.extend_from_slice(path);
+                        next_path.push(k.as_str());
+                        deep_merge_override_at(existing, v, &next_path);
                     }
                     _ => {
                         base_map.insert(k.clone(), v.clone());
@@ -149,6 +206,55 @@ pub fn deep_merge_override(base: &mut Value, patch: &Value) {
         }
         _ => {}
     }
+}
+
+/// Strip out-of-range integer port values from an override JSON object so a corrupt or
+/// malformed port override cannot brick profile loading.
+fn sanitize_override_value(ov: &mut Value) {
+    let Some(map) = ov.as_object_mut() else {
+        return;
+    };
+    for key in ["port", "socks-port", "mixed-port", "redir-port", "tproxy-port"] {
+        let invalid = map
+            .get(key)
+            .and_then(Value::as_i64)
+            .is_some_and(|p| !(0..=65535).contains(&p));
+        if invalid {
+            emit_app_log(
+                LogLevel::Warning,
+                format!("[APP] Ignoring out-of-range override '{key}'"),
+            );
+            map.remove(key);
+        }
+    }
+}
+
+fn yaml_options() -> serde_saphyr::Options {
+    serde_saphyr::options! {
+        strict_booleans: true,
+        reject_unsupported_tags: true,
+        ignore_binary_tag_for_string: true,
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::PassThrough,
+        budget: serde_saphyr::budget! { max_depth: meow_common::yaml::MAX_DEPTH },
+    }
+}
+
+fn parse_yaml_doc(raw_yaml: &str) -> Result<Value> {
+    let parsed = meow_common::yaml::run_on_parse_stack(raw_yaml, |doc| {
+        serde_saphyr::from_str_with_options::<Value>(doc, yaml_options())
+    })
+    .map_err(|e| anyhow!("spawn YAML parse thread: {e}"))?;
+    parsed.context("parsing config.yaml")
+}
+
+fn serialize_yaml_doc(doc: &Value) -> Result<String> {
+    serde_saphyr::to_string_with_options(
+        doc,
+        serde_saphyr::ser_options! {
+            folded_wrap_chars: usize::MAX,
+        },
+    )
+    .context("serializing patched YAML")
 }
 
 /// Normalize provider path safely under `<profile_dir>/providers/...`
@@ -192,15 +298,17 @@ pub fn patch_yaml_str(
     persist_json: &str,
     session_json: &str,
 ) -> Result<PatchedConfig> {
-    let mut doc: Value = serde_saphyr::from_str(raw_yaml).context("parsing config.yaml")?;
+    let mut doc: Value = parse_yaml_doc(raw_yaml)?;
     if !doc.is_object() {
         doc = Value::Object(Map::new());
     }
 
-    if let Ok(ov) = serde_json::from_str::<Value>(persist_json) {
+    if let Ok(mut ov) = serde_json::from_str::<Value>(persist_json) {
+        sanitize_override_value(&mut ov);
         deep_merge_override(&mut doc, &ov);
     }
-    if let Ok(ov) = serde_json::from_str::<Value>(session_json) {
+    if let Ok(mut ov) = serde_json::from_str::<Value>(session_json) {
+        sanitize_override_value(&mut ov);
         deep_merge_override(&mut doc, &ov);
     }
 
@@ -224,7 +332,10 @@ pub fn patch_yaml_str(
         None
     } else {
         Some(
-            Regex::new(&subtitle_pattern_str)
+            RegexBuilder::new(&subtitle_pattern_str)
+                .backtrack_limit(SUBTITLE_REGEX_BACKTRACK_LIMIT)
+                .delegate_size_limit(SUBTITLE_REGEX_SIZE_LIMIT)
+                .build()
                 .map_err(|e| anyhow!("compile ui-subtitle-pattern: {e}"))?,
         )
     };
@@ -366,7 +477,7 @@ pub fn patch_yaml_str(
         root.insert("global-ua".into(), Value::String(state::default_user_agent()));
     }
 
-    let yaml = serde_saphyr::to_string(&doc).context("serializing patched YAML")?;
+    let yaml = serialize_yaml_doc(&doc)?;
     Ok(PatchedConfig {
         yaml,
         subtitle_pattern,
@@ -469,46 +580,50 @@ fn patch_dns(root: &mut Map<String, Value>, append_system_dns: &mut bool) {
     }
 }
 
-pub async fn load_profile(profile_dir: &Path) -> Result<()> {
+pub async fn load_profile(profile_dir: &Path, expected_gen: u64) -> Result<()> {
+    if state::engine_generation() != expected_gen {
+        return Ok(());
+    }
     let patched = unmarshal_and_patch(profile_dir)?;
-    apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern).await
+    apply_patched_yaml(
+        &patched.yaml,
+        patched.group_order,
+        patched.subtitle_pattern,
+        expected_gen,
+    )
+    .await
 }
 
-pub async fn load_default() -> Result<()> {
-    apply_patched_yaml(MINIMAL_DEFAULT_CONFIG, Vec::new(), None).await
+pub async fn load_default(expected_gen: u64) -> Result<()> {
+    apply_patched_yaml(MINIMAL_DEFAULT_CONFIG, Vec::new(), None, expected_gen).await
 }
 
 async fn apply_patched_yaml(
     yaml: &str,
     group_order: Vec<String>,
     subtitle_pattern: Option<Regex>,
+    expected_gen: u64,
 ) -> Result<()> {
-    let config = meow_config::load_config_from_str(yaml).await?;
-
-    // Preserve Android's Clash-compatible User-Agent when a minimal/default config omits `global-ua`.
-    if config
-        .raw
-        .global_ua
-        .as_deref()
-        .is_none_or(|s| s.trim().is_empty())
-    {
-        meow_common::set_global_ua(Some(&state::default_user_agent()));
+    let _lifecycle = ENGINE_LIFECYCLE_LOCK.lock().await;
+    if state::engine_generation() != expected_gen {
+        return Ok(());
     }
 
-    set_log_level(LogLevel::from_config_str(&config.general.log_level));
-    meow_common::dial::set_tcp_concurrent(config.general.tcp_concurrent);
-    if let Ok(keepalive) = meow_config::resolve_outbound_tcp_keepalive(&config.raw) {
-        meow_common::set_outbound_tcp_keepalive(keepalive);
-    }
-    meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
+    let prev_ua = meow_common::global_ua();
+    let config = match meow_config::load_config_from_str(yaml).await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            meow_common::set_global_ua(prev_ua.as_deref());
+            return Err(e);
+        }
+    };
 
-    // Install HostResolver so outbound proxy dials never loop through libc getaddrinfo.
-    meow_common::set_host_resolver(Arc::new(
-        meow_dns::ResolverHostHook::new_with_proxy_resolver(
-            Arc::clone(&config.dns.resolver),
-            config.dns.proxy_resolver.clone(),
-        ),
-    ));
+    // A reset or newer load arrived while `load_config_from_str` was awaiting:
+    // restore prior global UA and discard this stale generation completely.
+    if state::engine_generation() != expected_gen {
+        meow_common::set_global_ua(prev_ua.as_deref());
+        return Ok(());
+    }
 
     let health_specs = meow_config::extract_health_check_specs(
         config.raw.proxy_groups.as_deref().unwrap_or(&[]),
@@ -517,8 +632,8 @@ async fn apply_patched_yaml(
         Arc::new(config.proxy_providers.into_iter().collect());
     let rule_providers = Arc::new(RwLock::new(config.rule_providers));
     let raw_proxy_providers = config.raw.proxy_providers.clone();
-
-    let suspended = state::global().suspended.load(Ordering::SeqCst);
+    let sniffer = Arc::new(SnifferRuntime::new(config.sniffer.clone()));
+    let keepalive = meow_config::resolve_outbound_tcp_keepalive(&config.raw).ok();
 
     // Build a fresh `Tunnel` per full profile load so `dialer_registry` and
     // `dns_outbound_cell` (one-shot `OnceLock`s on `Tunnel`) always match the
@@ -537,42 +652,83 @@ async fn apply_patched_yaml(
         config.sub_rules,
         config.dialer_registry,
     );
-    // Wire `dns.respect-rules` so rule-routed DNS upstreams can dial through the live tunnel.
-    if let Some(cell) = &config.dns.respect_rules_cell {
-        meow_tunnel::rules_dialer::publish(
-            cell,
-            &tunnel,
-            config.dns.respect_rules_bootstrap.clone(),
-        );
-    }
-    tunnel.spawn_background_tasks();
-
-    let (p_sup, r_sup) = if suspended {
-        (None, None)
-    } else {
-        tunnel.reconcile_health_checks(&health_specs);
-        let ps = ProxyProviderRefreshSupervisor::default();
-        ps.reconcile(&proxy_providers, raw_proxy_providers.as_ref());
-        let rs = RuleProviderRefreshSupervisor::default();
-        rs.reconcile(&rule_providers);
-        (Some(ps), Some(rs))
-    };
 
     let tunnel_for_listeners = tunnel.clone();
-    let new_engine = ActiveEngine {
-        tunnel,
-        resolver: Arc::clone(&config.dns.resolver),
-        proxy_providers: Arc::clone(&proxy_providers),
-        rule_providers: Arc::clone(&rule_providers),
-        raw_proxy_providers,
-        health_specs,
-        group_order,
-        proxy_provider_refresh: p_sup,
-        rule_provider_refresh: r_sup,
+    let old_engine = {
+        // Hold `engine.write()` while checking `engine_generation`, applying process
+        // globals, reading `suspended`, and installing the new engine so neither a
+        // newer load/reset nor `state::set_suspended()` can interleave with commit.
+        let mut engine_guard = state::global().engine.write();
+        if state::engine_generation() != expected_gen {
+            meow_common::set_global_ua(prev_ua.as_deref());
+            return Ok(());
+        }
+
+        // Preserve Android's Clash-compatible User-Agent when a minimal/default config omits `global-ua`.
+        if config
+            .raw
+            .global_ua
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            meow_common::set_global_ua(Some(&state::default_user_agent()));
+        }
+
+        set_log_level(LogLevel::from_config_str(&config.general.log_level));
+        meow_common::dial::set_tcp_concurrent(config.general.tcp_concurrent);
+        if let Some(ka) = keepalive {
+            meow_common::set_outbound_tcp_keepalive(ka);
+        }
+        meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
+
+        // Install HostResolver so outbound proxy dials never loop through libc getaddrinfo.
+        meow_common::set_host_resolver(Arc::new(
+            meow_dns::ResolverHostHook::new_with_proxy_resolver(
+                Arc::clone(&config.dns.resolver),
+                config.dns.proxy_resolver.clone(),
+            ),
+        ));
+
+        // Wire `dns.respect-rules` so rule-routed DNS upstreams can dial through the live tunnel.
+        if let Some(cell) = &config.dns.respect_rules_cell {
+            meow_tunnel::rules_dialer::publish(
+                cell,
+                &tunnel,
+                config.dns.respect_rules_bootstrap.clone(),
+            );
+        }
+        tunnel.spawn_background_tasks();
+
+        let suspended = state::global().suspended.load(Ordering::SeqCst);
+        let (p_sup, r_sup) = if suspended {
+            (None, None)
+        } else {
+            tunnel.reconcile_health_checks(&health_specs);
+            let ps = ProxyProviderRefreshSupervisor::default();
+            ps.reconcile(&proxy_providers, raw_proxy_providers.as_ref());
+            let rs = RuleProviderRefreshSupervisor::default();
+            rs.reconcile(&rule_providers);
+            (Some(ps), Some(rs))
+        };
+
+        let new_engine = ActiveEngine {
+            tunnel,
+            resolver: Arc::clone(&config.dns.resolver),
+            sniffer: Arc::clone(&sniffer),
+            proxy_providers: Arc::clone(&proxy_providers),
+            rule_providers: Arc::clone(&rule_providers),
+            raw_proxy_providers,
+            health_specs,
+            group_order,
+            proxy_provider_refresh: p_sup,
+            rule_provider_refresh: r_sup,
+            health_cancel: CancellationToken::new(),
+        };
+        engine_guard.replace(new_engine)
     };
 
-    let old_engine = state::global().engine.write().replace(new_engine);
     if let Some(old) = old_engine {
+        old.health_cancel.cancel();
         let (up, down) = old.tunnel.statistics().snapshot();
         state::global()
             .traffic
@@ -589,7 +745,7 @@ async fn apply_patched_yaml(
         &tunnel_for_listeners,
         &config.listeners,
         &config.auth,
-        &config.sniffer,
+        &sniffer,
     )
     .await;
 
@@ -610,20 +766,31 @@ struct FetchStatusJson<'a> {
     max: i32,
 }
 
-async fn fetch_to_file(url_str: &str, dest: &Path) -> Result<()> {
+async fn fetch_to_file(url_str: &str, dest: &Path, allow_content: bool) -> Result<()> {
     let parsed = Url::parse(url_str).with_context(|| format!("invalid url: {url_str}"))?;
     let bytes = match parsed.scheme() {
         "http" | "https" => meow_config::internal_http::fetch_direct(url_str)
             .await
             .map_err(|e| anyhow!("fetch {url_str}: {e}"))?,
         "content" => {
+            if !allow_content {
+                return Err(anyhow!(
+                    "content:// scheme is not permitted for provider URLs"
+                ));
+            }
             let u = url_str.to_string();
             tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
                 let fd = protect::open_content_fd(&u).map_err(|e| anyhow!(e))?;
                 // SAFETY: `Content.open` returns a freshly detached fd owned by us.
-                let mut file = unsafe { File::from_raw_fd(fd) };
+                let file = unsafe { File::from_raw_fd(fd) };
                 let mut buf = Vec::new();
-                file.read_to_end(&mut buf)?;
+                file.take(MAX_CONTENT_BYTES + 1).read_to_end(&mut buf)?;
+                if buf.len() as u64 > MAX_CONTENT_BYTES {
+                    return Err(anyhow!(
+                        "content:// payload exceeds {} MiB limit",
+                        MAX_CONTENT_BYTES / (1024 * 1024)
+                    ));
+                }
                 Ok(buf)
             })
             .await??
@@ -631,10 +798,7 @@ async fn fetch_to_file(url_str: &str, dest: &Path) -> Result<()> {
         other => return Err(anyhow!("unsupported scheme '{other}' in {url_str}")),
     };
 
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(dest, &bytes)?;
+    write_file_atomic(dest, &bytes)?;
     Ok(())
 }
 
@@ -648,7 +812,13 @@ where
     F: Fn(&str),
 {
     let config_path = profile_dir.join("config.yaml");
-    if !config_path.exists() || force {
+    let needs_fetch = !url.trim().is_empty()
+        && (force
+            || !config_path.exists()
+            || fs::metadata(&config_path)
+                .map(|m| m.len() == 0)
+                .unwrap_or(true));
+    if needs_fetch {
         let host = Url::parse(url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
@@ -660,11 +830,14 @@ where
             max: -1,
         })?;
         report(&status);
-        fetch_to_file(url, &config_path).await?;
+        fetch_to_file(url, &config_path, true).await?;
+    } else if !config_path.exists() {
+        return Err(anyhow!("missing config.yaml and no source URL provided"));
     }
 
     let patched = unmarshal_and_patch(profile_dir)?;
     let total = patched.provider_entries.len() as i32;
+    let deadline = Instant::now() + PROVIDER_TOTAL_TIMEOUT;
     for (idx, (name, prov_url, prov_path)) in patched.provider_entries.iter().enumerate() {
         let status = serde_json::to_string(&FetchStatusJson {
             action: "FetchProviders",
@@ -675,11 +848,30 @@ where
         report(&status);
 
         if force || !prov_path.exists() {
-            if let Err(e) = fetch_to_file(prov_url, prov_path).await {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 emit_app_log(
                     LogLevel::Warning,
-                    format!("[APP] Prefetch provider '{name}' failed: {e}"),
+                    format!("[APP] Skipping remaining provider prefetches after {PROVIDER_TOTAL_TIMEOUT:?} budget"),
                 );
+                break;
+            }
+            let per_timeout = remaining.min(PROVIDER_FETCH_TIMEOUT);
+            match tokio::time::timeout(per_timeout, fetch_to_file(prov_url, prov_path, false)).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    emit_app_log(
+                        LogLevel::Warning,
+                        format!("[APP] Prefetch provider '{name}' failed: {e}"),
+                    );
+                }
+                Err(_) => {
+                    emit_app_log(
+                        LogLevel::Warning,
+                        format!("[APP] Prefetch provider '{name}' timed out after {per_timeout:?}"),
+                    );
+                }
             }
         }
     }
@@ -692,8 +884,9 @@ where
     })?;
     report(&status);
 
-    // Dry-run parse & build to validate the configuration completely without
-    // clobbering the active profile's global User-Agent.
+    // Dry-run parse & build under the lifecycle lock so restoring `global_ua`
+    // cannot race a concurrent `load_profile` / `load_default`.
+    let _lifecycle = ENGINE_LIFECYCLE_LOCK.lock().await;
     let prev_ua = meow_common::global_ua();
     let res = meow_config::load_config_from_str(&patched.yaml).await;
     meow_common::set_global_ua(prev_ua.as_deref());
@@ -727,6 +920,7 @@ pub fn query_providers() -> Vec<ProviderDto> {
         let vehicle = match p.vehicle_type {
             "HTTP" | "http" => "HTTP",
             "File" | "file" => "File",
+            "Inline" | "inline" => "Inline",
             _ => "Compatible",
         };
         out.push(ProviderDto {
@@ -792,11 +986,16 @@ pub fn install_sideload_geoip(data: Option<&[u8]>) -> Result<()> {
     let home = state::global().home_dir.read().clone();
     let active_mmdb = home.join("Country.mmdb");
     let default_mmdb = home.join("Country.mmdb.default");
+    let sideload_marker = home.join("Country.mmdb.sideload");
 
     match data {
         None => {
+            let _ = fs::remove_file(&sideload_marker);
             if default_mmdb.exists() {
-                fs::copy(&default_mmdb, &active_mmdb)
+                // Atomic temp-file + rename prevents SIGBUS on any live mmap reader.
+                let bytes = fs::read(&default_mmdb)
+                    .with_context(|| "reading default Country.mmdb")?;
+                write_file_atomic(&active_mmdb, &bytes)
                     .with_context(|| "restoring default Country.mmdb")?;
             }
             Ok(())
@@ -804,10 +1003,8 @@ pub fn install_sideload_geoip(data: Option<&[u8]>) -> Result<()> {
         Some(bytes) => {
             maxminddb::Reader::from_source(bytes.to_vec())
                 .map_err(|e| anyhow!("load sideload geoip mmdb: {e}"))?;
-            fs::create_dir_all(&home)?;
-            let tmp = home.join("Country.mmdb.tmp");
-            fs::write(&tmp, bytes)?;
-            fs::rename(&tmp, &active_mmdb)?;
+            write_file_atomic(&active_mmdb, bytes)?;
+            let _ = fs::write(&sideload_marker, b"1");
             Ok(())
         }
     }
@@ -1005,7 +1202,8 @@ rules:
         )
         .unwrap();
 
-        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern)
+        let gen = state::next_engine_generation();
+        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern, gen)
             .await
             .unwrap();
 
@@ -1023,7 +1221,8 @@ rules:
         assert_eq!(group.proxies[1].kind, "Vless");
 
         // Reloading back to default config swaps the Tunnel cleanly with no stale state.
-        load_default().await.unwrap();
+        let gen2 = state::next_engine_generation();
+        load_default(gen2).await.unwrap();
         assert_eq!(crate::proxies::query_tunnel_mode_str(), "rule");
         assert!(crate::proxies::query_group("Proxy", "Default").is_none());
     }
@@ -1070,7 +1269,8 @@ rules:
   - MATCH,Auto
 "#;
         let patched = patch_yaml_str(yaml, Path::new("/tmp/cfa-v033-test"), "{}", "{}").unwrap();
-        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern)
+        let gen = state::next_engine_generation();
+        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern, gen)
             .await
             .unwrap();
 
@@ -1090,7 +1290,8 @@ rules:
             Some(state::default_user_agent().as_str())
         );
 
-        load_default().await.unwrap();
+        let gen2 = state::next_engine_generation();
+        load_default(gen2).await.unwrap();
         assert_eq!(
             meow_common::global_ua().as_deref(),
             Some(state::default_user_agent().as_str())
@@ -1128,19 +1329,105 @@ rules:
             "respect-rules: true must produce a respect_rules_cell"
         );
 
-        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern)
+        let gen = state::next_engine_generation();
+        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern, gen)
             .await
             .unwrap();
         assert_eq!(meow_common::global_ua().as_deref(), Some("CustomUA/1.0"));
         assert!(meow_proxy::health::unified_delay());
         assert!(!meow_common::dial::tcp_concurrent());
 
-        load_default().await.unwrap();
+        let gen2 = state::next_engine_generation();
+        load_default(gen2).await.unwrap();
         assert_eq!(
             meow_common::global_ua().as_deref(),
             Some(state::default_user_agent().as_str())
         );
         assert!(!meow_proxy::health::unified_delay());
         assert!(meow_common::dial::tcp_concurrent());
+    }
+
+    #[test]
+    fn strict_booleans_and_depth_budget_protect_yaml_patch() {
+        // YAML 1.1 `NO` (Norway) must remain a string rather than turning into `false`.
+        let yaml = r#"
+mode: rule
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+  fallback-filter:
+    geoip: true
+    geoip-code: NO
+proxies:
+  - name: NO
+    type: direct
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [NO]
+rules:
+  - MATCH,Proxy
+"#;
+        let patched = patch_yaml_str(yaml, Path::new("/tmp/cfa-strict"), "{}", "{}").unwrap();
+        let out: Value = parse_yaml_doc(&patched.yaml).unwrap();
+        assert_eq!(out["dns"]["fallback-filter"]["geoip-code"], "NO");
+        assert_eq!(out["proxies"][0]["name"], "NO");
+
+        // Excessively nested YAML must fail cleanly with an error, never stack-overflow.
+        let deep = format!("{}{}", "[".repeat(64), "]".repeat(64));
+        assert!(patch_yaml_str(&deep, Path::new("/tmp/cfa-deep"), "{}", "{}").is_err());
+    }
+
+    #[test]
+    fn override_replaces_hosts_and_nameserver_policy_and_drops_invalid_ports() {
+        let mut base: Value = serde_json::json!({
+            "hosts": {"a.example": "1.1.1.1"},
+            "dns": {
+                "enable": true,
+                "nameserver-policy": {"+.cn": "223.5.5.5"}
+            }
+        });
+        let mut ov: Value = serde_json::json!({
+            "port": 70000,
+            "socks-port": -1,
+            "mixed-port": 7890,
+            "hosts": {},
+            "dns": {"nameserver-policy": {"+.internal": "10.0.0.1"}}
+        });
+        sanitize_override_value(&mut ov);
+        deep_merge_override(&mut base, &ov);
+
+        assert!(base.get("port").is_none());
+        assert!(base.get("socks-port").is_none());
+        assert_eq!(base["mixed-port"], 7890);
+        assert_eq!(base["hosts"], serde_json::json!({}));
+        assert_eq!(
+            base["dns"]["nameserver-policy"],
+            serde_json::json!({"+.internal": "10.0.0.1"})
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_fetch_rejects_content_scheme_and_stale_load_is_discarded() {
+        let err = fetch_to_file(
+            "content://io.github.meow.android.files/document/secret",
+            Path::new("/tmp/unused"),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("content://"));
+
+        let _engine_guard = state::TEST_ENGINE_LOCK.lock().await;
+        let gen1 = state::next_engine_generation();
+        load_default(gen1).await.unwrap();
+        let stale_gen = gen1;
+        let _gen2 = state::next_engine_generation();
+        // Applying a profile with an outdated generation must be a no-op.
+        let yaml = "mode: global\ndns:\n  enable: true\n  nameserver: [223.5.5.5]\nproxies:\n  - name: p\n    type: direct\nrules:\n  - MATCH,DIRECT\n";
+        apply_patched_yaml(yaml, Vec::new(), None, stale_gen)
+            .await
+            .unwrap();
+        assert_eq!(crate::proxies::query_tunnel_mode_str(), "rule");
     }
 }

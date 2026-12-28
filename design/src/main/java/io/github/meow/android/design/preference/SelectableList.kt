@@ -43,7 +43,7 @@ fun <T> PreferenceScreen.selectableList(
             value.get()
         }
 
-        impl.selected = values.indexOf(initial)
+        impl.selected = values.indexOf(initial).coerceAtLeast(0)
 
         impl.clicked {
             popupSelectMenu(impl, value, valuesText.map { context.getText(it) }, values)

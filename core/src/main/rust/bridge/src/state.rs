@@ -9,13 +9,15 @@ use meow_config::raw::RawProxyProvider;
 use meow_config::rule_provider::RuleProvider;
 use meow_config::rule_provider_refresh::RefreshSupervisor as RuleProviderRefreshSupervisor;
 use meow_dns::Resolver;
+use meow_listener::SnifferRuntime;
 use meow_tunnel::Tunnel;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -112,6 +114,7 @@ impl TrafficState {
 pub struct ActiveEngine {
     pub tunnel: Tunnel,
     pub resolver: Arc<Resolver>,
+    pub sniffer: Arc<SnifferRuntime>,
     pub proxy_providers: Arc<DashMap<String, Arc<ProxyProvider>>>,
     pub rule_providers: Arc<RwLock<HashMap<String, Arc<RuleProvider>>>>,
     pub raw_proxy_providers: Option<HashMap<String, RawProxyProvider>>,
@@ -119,6 +122,7 @@ pub struct ActiveEngine {
     pub group_order: Vec<String>,
     pub proxy_provider_refresh: Option<ProxyProviderRefreshSupervisor>,
     pub rule_provider_refresh: Option<RuleProviderRefreshSupervisor>,
+    pub health_cancel: CancellationToken,
 }
 
 pub struct GlobalState {
@@ -127,11 +131,14 @@ pub struct GlobalState {
     pub sdk_version: AtomicI32,
     pub tz_offset_secs: AtomicI32,
     pub suspended: AtomicBool,
+    pub engine_generation: AtomicU64,
     pub engine: RwLock<Option<ActiveEngine>>,
     pub subtitle_pattern: RwLock<Option<Arc<Regex>>>,
     pub installed_apps: RwLock<HashMap<i32, String>>,
     pub session_override: RwLock<String>,
     pub traffic: Mutex<TrafficState>,
+    pub logcat_cancel: Mutex<Option<(u64, CancellationToken)>>,
+    pub logcat_seq: AtomicU64,
 }
 
 static STATE: OnceLock<GlobalState> = OnceLock::new();
@@ -146,18 +153,47 @@ pub fn global() -> &'static GlobalState {
         sdk_version: AtomicI32::new(29),
         tz_offset_secs: AtomicI32::new(0),
         suspended: AtomicBool::new(false),
+        engine_generation: AtomicU64::new(0),
         engine: RwLock::new(None),
         subtitle_pattern: RwLock::new(None),
         installed_apps: RwLock::new(HashMap::new()),
         session_override: RwLock::new(String::from("{}")),
         traffic: Mutex::new(TrafficState::new()),
+        logcat_cancel: Mutex::new(None),
+        logcat_seq: AtomicU64::new(0),
     })
 }
 
+pub fn next_engine_generation() -> u64 {
+    global().engine_generation.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub fn engine_generation() -> u64 {
+    global().engine_generation.load(Ordering::SeqCst)
+}
+
+pub fn register_logcat_cancel(token: CancellationToken) -> u64 {
+    let id = global().logcat_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let prev = global().logcat_cancel.lock().replace((id, token));
+    if let Some((_, old)) = prev {
+        old.cancel();
+    }
+    id
+}
+
+pub fn cancel_logcat_if_matches(id: u64) {
+    let mut guard = global().logcat_cancel.lock();
+    if guard.as_ref().is_some_and(|(active_id, _)| *active_id == id) {
+        if let Some((_, token)) = guard.take() {
+            token.cancel();
+        }
+    }
+}
+
 /// Exact bit-packing contract expected by `io.github.meow.android.core.model.Traffic`
-/// (ported verbatim from `core/src/main/cpp/bridge_helper.c`).
+/// (ported from `core/src/main/cpp/bridge_helper.c`).
 pub fn down_scale_traffic(value: u64) -> u64 {
-    if value > 1042 * 1024 * 1024 {
+    if value > 1024 * 1024 * 1024 {
         return ((value.saturating_mul(100) / 1024 / 1024 / 1024) & 0x3FFF_FFFF) | (3u64 << 30);
     }
     if value > 1024 * 1024 {
@@ -190,12 +226,30 @@ pub fn current_resolver() -> Option<Arc<Resolver>> {
         .map(|e| Arc::clone(&e.resolver))
 }
 
+pub fn current_sniffer() -> Option<Arc<SnifferRuntime>> {
+    global()
+        .engine
+        .read()
+        .as_ref()
+        .map(|e| Arc::clone(&e.sniffer))
+}
+
+pub fn current_health_cancel() -> Option<CancellationToken> {
+    global()
+        .engine
+        .read()
+        .as_ref()
+        .map(|e| e.health_cancel.clone())
+}
+
 pub fn set_suspended(suspended: bool) {
+    // Acquire `engine.write()` before flipping `suspended` so `apply_patched_yaml`
+    // cannot observe a stale suspend state while installing a new engine.
+    let mut guard = global().engine.write();
     let prev = global().suspended.swap(suspended, Ordering::SeqCst);
     if prev == suspended {
         return;
     }
-    let mut guard = global().engine.write();
     let Some(engine) = guard.as_mut() else {
         return;
     };
@@ -309,6 +363,7 @@ rules:
         let engine = ActiveEngine {
             tunnel,
             resolver: Arc::clone(&cfg.dns.resolver),
+            sniffer: Arc::new(SnifferRuntime::new(cfg.sniffer)),
             proxy_providers: Arc::new(DashMap::new()),
             rule_providers: Arc::new(RwLock::new(HashMap::new())),
             raw_proxy_providers: None,
@@ -316,6 +371,7 @@ rules:
             group_order: vec!["Auto".to_string()],
             proxy_provider_refresh: None,
             rule_provider_refresh: None,
+            health_cancel: CancellationToken::new(),
         };
         let prev_engine = global().engine.write().replace(engine);
         global().suspended.store(false, Ordering::SeqCst);
@@ -339,5 +395,23 @@ rules:
         }
         *global().engine.write() = prev_engine;
         global().suspended.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn logcat_unsubscribe_only_cancels_matching_subscription() {
+        let tok1 = CancellationToken::new();
+        let id1 = register_logcat_cancel(tok1.clone());
+        let tok2 = CancellationToken::new();
+        let id2 = register_logcat_cancel(tok2.clone());
+
+        assert!(tok1.is_cancelled(), "replacing subscription must cancel previous");
+        assert!(!tok2.is_cancelled());
+
+        // Stale unsubscribe from subscriber 1 must NOT cancel subscriber 2.
+        cancel_logcat_if_matches(id1);
+        assert!(!tok2.is_cancelled());
+
+        cancel_logcat_if_matches(id2);
+        assert!(tok2.is_cancelled());
     }
 }

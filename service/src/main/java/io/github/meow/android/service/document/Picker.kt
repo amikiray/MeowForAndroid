@@ -2,6 +2,7 @@ package io.github.meow.android.service.document
 
 import android.content.Context
 import android.provider.DocumentsContract
+import io.github.meow.android.service.ProfileProcessor
 import io.github.meow.android.service.R
 import io.github.meow.android.service.data.ImportedDao
 import io.github.meow.android.service.data.Pending
@@ -9,6 +10,7 @@ import io.github.meow.android.service.data.PendingDao
 import io.github.meow.android.service.model.Profile
 import io.github.meow.android.service.util.importedDir
 import io.github.meow.android.service.util.pendingDir
+import java.io.File
 import java.io.FileNotFoundException
 import java.util.*
 
@@ -48,16 +50,12 @@ class Picker(private val context: Context) {
             )
         }
 
-        if (writable) {
-            cloneToPending(path.uuid)
-        }
-
-        val imported = ImportedDao().queryByUUID(path.uuid)
-        val pending = PendingDao().queryByUUID(path.uuid)
-
         if (path.scope == null) {
             if (writable)
                 throw IllegalArgumentException("invalid open mode")
+
+            val imported = ImportedDao().queryByUUID(path.uuid)
+            val pending = PendingDao().queryByUUID(path.uuid)
 
             return VirtualDocument(
                 id = path.uuid.toString(),
@@ -72,16 +70,25 @@ class Picker(private val context: Context) {
 
         if (path.relative == null) {
             if (path.scope == Path.Scope.Configuration) {
-                val type = pending?.type ?: imported?.type
+                val existingImported = ImportedDao().queryByUUID(path.uuid)
+                val existingPending = PendingDao().queryByUUID(path.uuid)
+                val type = existingPending?.type ?: existingImported?.type
                 ?: throw FileNotFoundException("profile not found")
 
                 if (writable && type != Profile.Type.File)
                     throw IllegalArgumentException("invalid open mode")
 
-                val flags: Set<Flag> = if (type == Profile.Type.Url)
-                    emptySet()
-                else
+                if (writable) {
+                    cloneToPending(path.uuid)
+                }
+
+                val imported = ImportedDao().queryByUUID(path.uuid)
+                val pending = PendingDao().queryByUUID(path.uuid)
+
+                val flags: Set<Flag> = if (type == Profile.Type.File)
                     setOf(Flag.Writable)
+                else
+                    emptySet()
 
                 return FileDocument(
                     file = when {
@@ -94,6 +101,13 @@ class Picker(private val context: Context) {
                     nameOverride = context.getString(R.string.configuration_yaml)
                 )
             } else {
+                if (writable) {
+                    cloneToPending(path.uuid)
+                }
+
+                val imported = ImportedDao().queryByUUID(path.uuid)
+                val pending = PendingDao().queryByUUID(path.uuid)
+
                 return FileDocument(
                     file = when {
                         pending != null -> context.pendingDir.resolve(pending.uuid.toString())
@@ -110,37 +124,57 @@ class Picker(private val context: Context) {
         if (path.scope != Path.Scope.Providers)
             throw FileNotFoundException("invalid path")
 
+        if (writable) {
+            cloneToPending(path.uuid)
+        }
+
+        val imported = ImportedDao().queryByUUID(path.uuid)
+        val pending = PendingDao().queryByUUID(path.uuid)
+        val providersDir = when {
+            pending != null -> context.pendingDir.resolve(pending.uuid.toString())
+            imported != null -> context.importedDir.resolve(imported.uuid.toString())
+            else -> throw FileNotFoundException("profile not found")
+        }.resolve("providers")
+
+        val target = providersDir.resolve(path.relative.joinToString(separator = "/"))
+        val providersCanonical = providersDir.canonicalFile
+        val targetCanonical = target.canonicalFile
+        val rootPrefix = providersCanonical.path.let {
+            if (it.endsWith(File.separator)) it else "$it${File.separator}"
+        }
+        if (targetCanonical != providersCanonical && !targetCanonical.path.startsWith(rootPrefix)) {
+            throw SecurityException("path escapes providers directory")
+        }
+
         return FileDocument(
-            file = when {
-                pending != null -> context.pendingDir.resolve(pending.uuid.toString())
-                imported != null -> context.importedDir.resolve(imported.uuid.toString())
-                else -> throw FileNotFoundException("profile not found")
-            }.resolve("providers").resolve(path.relative.joinToString(separator = "/")),
+            file = target,
             flags = setOf(Flag.Writable, Flag.Deletable)
         )
     }
 
     private suspend fun cloneToPending(uuid: UUID) {
-        if (PendingDao().queryByUUID(uuid) != null)
-            return
+        ProfileProcessor.withProfileLock {
+            if (PendingDao().queryByUUID(uuid) != null)
+                return@withProfileLock
 
-        val imported =
-            ImportedDao().queryByUUID(uuid) ?: throw FileNotFoundException("profile not found")
+            val imported =
+                ImportedDao().queryByUUID(uuid) ?: throw FileNotFoundException("profile not found")
 
-        PendingDao().insert(
-            Pending(
-                imported.uuid,
-                imported.name,
-                imported.type,
-                imported.source,
-                imported.interval
+            val source = context.importedDir.resolve(uuid.toString())
+            val target = context.pendingDir.resolve(uuid.toString())
+
+            target.deleteRecursively()
+            source.copyRecursively(target)
+
+            PendingDao().insert(
+                Pending(
+                    imported.uuid,
+                    imported.name,
+                    imported.type,
+                    imported.source,
+                    imported.interval
+                )
             )
-        )
-
-        val source = context.importedDir.resolve(uuid.toString())
-        val target = context.pendingDir.resolve(uuid.toString())
-
-        target.deleteRecursively()
-        source.copyRecursively(target)
+        }
     }
 }

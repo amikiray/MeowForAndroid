@@ -11,6 +11,7 @@ import io.github.meow.android.common.util.PatternFileName
 import io.github.meow.android.service.document.*
 import kotlinx.coroutines.runBlocking
 import java.io.FileNotFoundException
+import java.io.IOException
 import android.provider.DocumentsContract.Document as D
 
 class FilesProvider : DocumentsProvider() {
@@ -105,7 +106,18 @@ class FilesProvider : DocumentsProvider() {
                 throw IllegalArgumentException("unable to rename $document")
             }
 
-            document.file.renameTo(parent.resolve(name))
+            val target = parent.resolve(name)
+            val parentCanonical = parent.canonicalFile
+            val targetCanonical = target.canonicalFile
+            if (targetCanonical.parentFile != parentCanonical) {
+                throw SecurityException("invalid rename target $displayName")
+            }
+            if (target.exists() && targetCanonical != document.file.canonicalFile) {
+                throw IllegalArgumentException("file already exists: $name")
+            }
+            if (!document.file.renameTo(target)) {
+                throw IOException("unable to rename $documentId to $name")
+            }
 
             path.copy(relative = path.relative.dropLast(1) + name).toString()
         }
@@ -121,11 +133,12 @@ class FilesProvider : DocumentsProvider() {
                 val doc = parentDocumentId ?: "/"
                 val path = Paths.resolve(doc)
                 val documents = picker.list(path)
+                val baseDoc = path.toString().trimEnd('/')
 
                 MatrixCursor(resolveDocumentProjection(projection)).apply {
                     documents.forEach {
                         newRow().applyDocument(it)
-                            .add(D.COLUMN_DOCUMENT_ID, "$doc/${it.id}")
+                            .add(D.COLUMN_DOCUMENT_ID, "$baseDoc/${it.id}")
                     }
                 }
             } catch (e: Exception) {
@@ -174,7 +187,21 @@ class FilesProvider : DocumentsProvider() {
         if (parentDocumentId == null || documentId == null)
             return false
 
-        return documentId.startsWith(parentDocumentId)
+        return runCatching {
+            val parent = Paths.resolve(parentDocumentId)
+            val child = Paths.resolve(documentId)
+
+            if (parent.uuid == null) return@runCatching true
+            if (parent.uuid != child.uuid) return@runCatching false
+
+            if (parent.scope == null) return@runCatching true
+            if (parent.scope != child.scope) return@runCatching false
+
+            val parentRel = parent.relative ?: return@runCatching true
+            val childRel = child.relative ?: return@runCatching false
+
+            childRel.size >= parentRel.size && childRel.subList(0, parentRel.size) == parentRel
+        }.getOrDefault(false)
     }
 
     private fun MatrixCursor.RowBuilder.applyDocument(document: Document): MatrixCursor.RowBuilder {

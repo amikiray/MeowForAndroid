@@ -131,17 +131,21 @@ private suspend fun requestModelInputEntry(
                 val k = binding.keyView.text?.toString()?.trim() ?: ""
                 val v = binding.valueView.text?.toString()?.trim() ?: ""
 
-                if (k.isNotEmpty() && v.isNotEmpty()) {
+                if (k.isNotEmpty() && v.isNotEmpty() && ctx.isActive) {
                     ctx.resume(k to v)
                 }
             }
             .setView(binding.root)
             .create()
 
-        dialog.setOnCancelListener {
+        dialog.setOnDismissListener {
             if (!ctx.isCompleted) {
                 ctx.resume(null)
             }
+        }
+
+        ctx.invokeOnCancellation {
+            dialog.dismiss()
         }
 
         dialog.show()

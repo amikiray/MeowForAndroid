@@ -22,6 +22,11 @@ on:
         required: false
         type: string
         default: ""
+      sign:
+        description: "Sign release APKs with the configured keystore (false keeps dry-run builds unsigned)"
+        required: false
+        type: boolean
+        default: false
       sign_required:
         description: "Fail the build if Android release signing secrets are not configured"
         required: false
@@ -77,6 +82,7 @@ jobs:
           set -euo pipefail
           (yes || true) | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
             "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-34" "build-tools;30.0.3" "build-tools;34.0.0"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -93,10 +99,14 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SIGN_ENABLED: ${{ inputs.sign }}
           SIGN_REQUIRED: ${{ inputs.sign_required }}
         run: |
           set -euo pipefail
-          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+          if [ "$SIGN_ENABLED" != "true" ] && [ "$SIGN_REQUIRED" != "true" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Signing disabled for this run; building unsigned APKs."
+          elif [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 --decode > release.keystore
             chmod 600 release.keystore
             python3 - <<'PY'

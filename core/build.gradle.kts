@@ -1,6 +1,9 @@
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.time.Duration
 import java.util.Locale
 
@@ -55,6 +58,17 @@ dependencies {
     implementation(libs.kotlin.serialization.json)
 }
 
+fun compareNumericVersions(a: String, b: String): Int {
+    val pa = a.split('.', '-', '_').map { it.toIntOrNull() ?: 0 }
+    val pb = b.split('.', '-', '_').map { it.toIntOrNull() ?: 0 }
+    val maxLen = maxOf(pa.size, pb.size)
+    for (i in 0 until maxLen) {
+        val diff = pa.getOrElse(i) { 0 }.compareTo(pb.getOrElse(i) { 0 })
+        if (diff != 0) return diff
+    }
+    return a.compareTo(b)
+}
+
 fun resolveAndroidNdk(sdkDir: File): File {
     val envNdk = System.getenv("ANDROID_NDK_HOME") ?: System.getenv("ANDROID_NDK_ROOT")
     if (!envNdk.isNullOrBlank()) {
@@ -64,7 +78,7 @@ fun resolveAndroidNdk(sdkDir: File): File {
     val ndkRoot = sdkDir.resolve("ndk")
     val best = ndkRoot.listFiles()
         ?.filter { it.isDirectory && it.resolve("toolchains/llvm/prebuilt").isDirectory }
-        ?.maxByOrNull { it.name }
+        ?.maxWithOrNull { a, b -> compareNumericVersions(a.name, b.name) }
     if (best != null) return best
     return android.ndkDirectory
 }
@@ -76,7 +90,7 @@ fun resolveSdkCmake(sdkDir: File): File? {
             dir.name.startsWith("3.") &&
                 listOf("bin/cmake", "bin/cmake.exe").any { dir.resolve(it).exists() }
         }
-        ?.maxByOrNull { it.name }
+        ?.maxWithOrNull { a, b -> compareNumericVersions(a.name, b.name) }
         ?: return null
     return listOf("bin/cmake", "bin/cmake.exe")
         .map { candidates.resolve(it) }
@@ -109,9 +123,16 @@ fun registerCargoBuildTask(profileName: String, release: Boolean) {
         if (rustCrateDir.resolve("Cargo.lock").exists()) {
             inputs.file(rustCrateDir.resolve("Cargo.lock"))
         }
+        inputs.property("activeAbis", activeAbis.keys.sorted())
+        inputs.property("minSdk", android.defaultConfig.minSdk ?: 21)
         outputs.dir(outDir)
 
         doLast {
+            // Remove stale ABI folders from prior full/partial builds so universal APKs
+            // never package outdated libraries.
+            outDir.listFiles()
+                ?.filter { it.isDirectory && it.name !in activeAbis.keys }
+                ?.forEach { it.deleteRecursively() }
             val sdkDir = android.sdkDirectory
             val ndkDir = resolveAndroidNdk(sdkDir)
             val hostTag = ndkHostTag(ndkDir)
@@ -219,22 +240,50 @@ val downloadGeoipDatabase = tasks.register("downloadGeoipDatabase") {
 
     doLast {
         generatedAssetsDir.mkdirs()
+        temporaryDir.mkdirs()
+        val mmdbMagic = byteArrayOf(0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte()) +
+            "MaxMind.com".toByteArray(Charsets.US_ASCII)
+        fun hasMmdbMetadataMarker(file: File): Boolean {
+            if (file.length() < 1024) return false
+            val tailLen = minOf(file.length(), 128L * 1024L).toInt()
+            val tail = ByteArray(tailLen)
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(file.length() - tailLen)
+                raf.readFully(tail)
+            }
+            outer@ for (i in 0..(tail.size - mmdbMagic.size)) {
+                for (j in mmdbMagic.indices) {
+                    if (tail[i + j] != mmdbMagic[j]) continue@outer
+                }
+                return true
+            }
+            return false
+        }
+
         var lastError: Exception? = null
+        val tmp = temporaryDir.resolve("Country.mmdb.tmp")
         for (url in geoipUrls) {
             try {
                 logger.lifecycle("Downloading Country.mmdb from $url")
+                tmp.delete()
                 URL(url).openConnection().apply {
                     connectTimeout = 15_000
                     readTimeout = 30_000
                 }.getInputStream().use { input ->
-                    val tmp = generatedAssetsDir.resolve("Country.mmdb.tmp")
                     FileOutputStream(tmp).use { output -> input.copyTo(output) }
-                    if (tmp.length() > 0) {
-                        tmp.renameTo(databaseFile)
-                        return@doLast
-                    }
                 }
+                if (hasMmdbMetadataMarker(tmp)) {
+                    Files.move(
+                        tmp.toPath(),
+                        databaseFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                    return@doLast
+                }
+                tmp.delete()
+                lastError = IllegalStateException("Downloaded Country.mmdb failed MMDB header validation")
             } catch (e: Exception) {
+                tmp.delete()
                 lastError = e
                 logger.warn("Failed to download Country.mmdb from $url: ${e.message}")
             }

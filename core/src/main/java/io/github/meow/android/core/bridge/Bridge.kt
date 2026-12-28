@@ -1,7 +1,6 @@
 package io.github.meow.android.core.bridge
 
 import android.os.Build
-import android.os.ParcelFileDescriptor
 import androidx.annotation.Keep
 import io.github.meow.android.common.Global
 import io.github.meow.android.common.log.Log
@@ -48,7 +47,8 @@ object Bridge {
     external fun nativeClearOverride(slot: Int)
     external fun nativeInstallSideloadGeoip(data: ByteArray?)
     external fun nativeQueryConfiguration(): String
-    external fun nativeSubscribeLogcat(callback: LogcatInterface)
+    external fun nativeSubscribeLogcat(callback: LogcatInterface): Long
+    external fun nativeUnsubscribeLogcat(subscriptionId: Long)
 
     private external fun nativeInit(home: String, versionName: String, sdkVersion: Int)
 
@@ -56,9 +56,6 @@ object Bridge {
         System.loadLibrary("bridge")
 
         val ctx = Global.application
-
-        ParcelFileDescriptor.open(File(ctx.packageCodePath), ParcelFileDescriptor.MODE_READ_ONLY)
-            .detachFd()
 
         val homeDir = ctx.filesDir.resolve("meow").apply { mkdirs() }
         val home = homeDir.absolutePath
@@ -75,18 +72,39 @@ object Bridge {
     private fun seedGeoipDatabase(ctx: android.content.Context, homeDir: File) {
         val defaultMmdb = homeDir.resolve("Country.mmdb.default")
         val activeMmdb = homeDir.resolve("Country.mmdb")
+        val sideloadMarker = homeDir.resolve("Country.mmdb.sideload")
         val apkModified = File(ctx.packageCodePath).lastModified()
 
         runCatching {
+            var updatedDefault = false
             if (!defaultMmdb.exists() || defaultMmdb.lastModified() < apkModified) {
                 ctx.assets.open("Country.mmdb").use { input ->
                     val tmp = homeDir.resolve("Country.mmdb.default.tmp")
-                    tmp.outputStream().use { output -> input.copyTo(output) }
-                    tmp.renameTo(defaultMmdb)
+                    try {
+                        tmp.outputStream().use { output -> input.copyTo(output) }
+                        if (!tmp.renameTo(defaultMmdb)) {
+                            tmp.copyTo(defaultMmdb, overwrite = true)
+                            tmp.delete()
+                        }
+                        updatedDefault = true
+                    } catch (e: Exception) {
+                        tmp.delete()
+                        throw e
+                    }
                 }
             }
-            if (!activeMmdb.exists() && defaultMmdb.exists()) {
-                defaultMmdb.copyTo(activeMmdb, overwrite = false)
+            if (defaultMmdb.exists() && (!activeMmdb.exists() || (updatedDefault && !sideloadMarker.exists()))) {
+                val tmp = homeDir.resolve("Country.mmdb.tmp")
+                try {
+                    defaultMmdb.copyTo(tmp, overwrite = true)
+                    if (!tmp.renameTo(activeMmdb)) {
+                        tmp.copyTo(activeMmdb, overwrite = true)
+                        tmp.delete()
+                    }
+                } catch (e: Exception) {
+                    tmp.delete()
+                    throw e
+                }
             }
         }.onFailure {
             Log.w("Seed GeoIP database skipped: ${it.message}")

@@ -23,7 +23,7 @@ object ApplicationObserver {
         }
 
     val createdActivities: Set<Activity>
-        get() = activities
+        get() = synchronized(activityObserver) { activities.toSet() }
 
     private val activityObserver = object : Application.ActivityLifecycleCallbacks {
         @Synchronized
@@ -59,17 +59,23 @@ object ApplicationObserver {
 fun Context.verifyApk(): Boolean {
     return try {
         val info = applicationInfo
-        val sources = info.splitSourceDirs ?: arrayOf(info.sourceDir) ?: return false
+        val sources = listOfNotNull(info.sourceDir) + info.splitSourceDirs.orEmpty()
+        if (sources.isEmpty()) return false
 
         val regexNativeLibrary = Regex("lib/(\\S+)/libbridge.so")
         val availableAbi = Build.SUPPORTED_ABIS.toSet()
-        val apkAbi = sources
-            .asSequence()
-            .filter { File(it).exists() }
-            .flatMap { ZipFile(it).entries().asSequence() }
-            .mapNotNull { regexNativeLibrary.matchEntire(it.name) }
-            .mapNotNull { it.groups[1]?.value }
-            .toSet()
+        val apkAbi = mutableSetOf<String>()
+        for (source in sources) {
+            val file = File(source)
+            if (!file.exists()) continue
+            ZipFile(file).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val match = regexNativeLibrary.matchEntire(entries.nextElement().name)
+                    match?.groups?.get(1)?.value?.let(apkAbi::add)
+                }
+            }
+        }
 
         availableAbi.intersect(apkAbi).isNotEmpty()
     } catch (e: Exception) {

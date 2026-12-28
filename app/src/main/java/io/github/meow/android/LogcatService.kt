@@ -26,9 +26,9 @@ import io.github.meow.android.service.remote.ILogObserver
 import io.github.meow.android.service.remote.IRemoteService
 import io.github.meow.android.service.remote.unwrap
 import io.github.meow.android.util.logsDir
+import io.github.meow.android.util.unbindServiceSilent
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import java.io.IOException
 import java.util.*
 
 class LogcatService : Service(), CoroutineScope by CoroutineScope(Dispatchers.Default), IInterface {
@@ -53,13 +53,16 @@ class LogcatService : Service(), CoroutineScope by CoroutineScope(Dispatchers.De
 
         showNotification()
 
-        bindService(RemoteService::class.intent, connection, Context.BIND_AUTO_CREATE)
+        if (!bindService(RemoteService::class.intent, connection, Context.BIND_AUTO_CREATE)) {
+            Log.w("LogcatService failed to bind RemoteService")
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {
         cancel()
 
-        unbindService(connection)
+        unbindServiceSilent(connection)
 
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
 
@@ -89,10 +92,11 @@ class LogcatService : Service(), CoroutineScope by CoroutineScope(Dispatchers.De
             return stopSelf()
 
         launch(Dispatchers.IO) {
-            val service = binder.unwrap(IRemoteService::class).clash()
             val channel = Channel<LogMessage>(CACHE_CAPACITY)
+            var service: io.github.meow.android.service.remote.IClashManager? = null
 
             try {
+                service = binder.unwrap(IRemoteService::class).clash()
                 logsDir.mkdirs()
 
                 LogcatWriter(this@LogcatService).use {
@@ -112,12 +116,14 @@ class LogcatService : Service(), CoroutineScope by CoroutineScope(Dispatchers.De
                         cache.append(msg)
                     }
                 }
-            } catch (e: IOException) {
-                Log.e("Write log file: $e", e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("Logcat observer failed: $e", e)
             } finally {
                 withContext(NonCancellable) {
                     if (binder.isBinderAlive) {
-                        service.setLogObserver(null)
+                        runCatching { service?.setLogObserver(null) }
                     }
 
                     stopSelf()
@@ -161,6 +167,7 @@ class LogcatService : Service(), CoroutineScope by CoroutineScope(Dispatchers.De
         private const val CHANNEL_ID = "meow_logcat_channel"
         private const val CACHE_CAPACITY = 128
 
+        @Volatile
         var running: Boolean = false
     }
 }

@@ -6,6 +6,7 @@ use crate::state;
 use fancy_regex::Regex;
 use meow_common::{AdapterType, Proxy, TunnelMode};
 use serde::Serialize;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -98,13 +99,18 @@ pub fn query_group_names(exclude_not_selectable: bool) -> Vec<String> {
 
     let route = engine.tunnel.route_snapshot();
     let mut result = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
 
     if mode == TunnelMode::Global && route.proxies.contains_key("GLOBAL") {
+        seen.insert("GLOBAL");
         result.push("GLOBAL".to_string());
     }
 
-    // Preserve declared YAML order first, then append any remaining groups.
+    // Preserve declared YAML order first, deduplicating any explicit GLOBAL entry.
     for name in &engine.group_order {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
         if let Some(proxy) = route.proxies.get(name.as_str()) {
             let hidden = proxy.group_display().is_some_and(|d| d.hidden);
             if hidden {
@@ -116,6 +122,32 @@ pub fn query_group_names(exclude_not_selectable: bool) -> Vec<String> {
                 result.push(name.clone());
             }
         }
+    }
+
+    // Append any remaining non-hidden groups not listed in `group_order` in deterministic order.
+    let mut extra: Vec<&str> = route
+        .proxies
+        .iter()
+        .filter_map(|(name, proxy)| {
+            let key = name.as_str();
+            if key == "GLOBAL" || seen.contains(key) {
+                return None;
+            }
+            if proxy.group_display().is_some_and(|d| d.hidden) {
+                return None;
+            }
+            if is_group_type(proxy.adapter_type())
+                && (!exclude_not_selectable || proxy.adapter_type() == AdapterType::Selector)
+            {
+                Some(key)
+            } else {
+                None
+            }
+        })
+        .collect();
+    extra.sort_unstable();
+    for name in extra {
+        result.push(name.to_string());
     }
 
     result
@@ -232,6 +264,7 @@ pub async fn health_check_group(name: &str) {
     let Some(tunnel) = state::current_tunnel() else {
         return;
     };
+    let cancel = state::current_health_cancel();
     let route = tunnel.route_snapshot();
     let Some(group) = route.proxies.get(name).cloned() else {
         return;
@@ -251,24 +284,86 @@ pub async fn health_check_group(name: &str) {
         .map(|p| (p.name().to_string(), p))
         .collect();
 
-    let _ = meow_proxy::health::probe_many_bounded(
+    let work = meow_proxy::health::probe_many_bounded(
         probes,
         &url,
         expected.as_deref(),
         HEALTH_CHECK_TIMEOUT,
         HEALTH_CHECK_CONCURRENCY,
-    )
-    .await;
+    );
+    if let Some(cancel) = cancel {
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            _ = work => {}
+        }
+    } else {
+        let _ = work.await;
+    }
 }
 
 pub fn health_check_all() {
+    let Some(tunnel) = state::current_tunnel() else {
+        return;
+    };
+    let cancel = state::current_health_cancel();
     let groups = query_group_names(false);
-    let rt = state::runtime();
-    for name in groups {
-        rt.spawn(async move {
-            health_check_group(&name).await;
-        });
+    let route = tunnel.route_snapshot();
+
+    // Deduplicate proxies sharing the same (test_url, expected_status) across groups so
+    // health_check_all does not multiply concurrent probes by the number of groups.
+    type BatchKey = (String, Option<String>);
+    type ProbeList = Vec<(String, Arc<dyn Proxy>)>;
+    let mut batches: BTreeMap<BatchKey, ProbeList> = BTreeMap::new();
+    let mut seen: HashSet<(String, Option<String>, String)> = HashSet::new();
+
+    for group_name in groups {
+        let Some(group) = route.proxies.get(group_name.as_str()) else {
+            continue;
+        };
+        let Some(members) = group.member_proxies() else {
+            continue;
+        };
+        let url = group
+            .test_url()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_HEALTH_CHECK_URL)
+            .to_string();
+        let expected = group.expected_status().map(str::to_string);
+        let entry = batches.entry((url.clone(), expected.clone())).or_default();
+        for member in members {
+            let pname = member.name().to_string();
+            if seen.insert((url.clone(), expected.clone(), pname.clone())) {
+                entry.push((pname, member));
+            }
+        }
     }
+
+    if batches.is_empty() {
+        return;
+    }
+
+    state::runtime().spawn(async move {
+        let work = async {
+            for ((url, expected), probes) in batches {
+                let _ = meow_proxy::health::probe_many_bounded(
+                    probes,
+                    &url,
+                    expected.as_deref(),
+                    HEALTH_CHECK_TIMEOUT,
+                    HEALTH_CHECK_CONCURRENCY,
+                )
+                .await;
+            }
+        };
+        if let Some(cancel) = cancel {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = work => {}
+            }
+        } else {
+            work.await;
+        }
+    });
 }
 
 #[cfg(test)]

@@ -20,13 +20,16 @@ import io.github.meow.android.design.util.showExceptionToast
 import io.github.meow.android.log.LogcatFilter
 import io.github.meow.android.log.LogcatReader
 import io.github.meow.android.util.logsDir
+import io.github.meow.android.util.unbindServiceSilent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.io.OutputStreamWriter
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
+import kotlin.coroutines.resumeWithException
 
 class LogcatActivity : BaseActivity<LogcatDesign>() {
     private var conn: ServiceConnection? = null
@@ -45,7 +48,9 @@ class LogcatActivity : BaseActivity<LogcatDesign>() {
 
     private suspend fun mainLocalFile(file: LogFile) {
         val messages = try {
-            LogcatReader(this, file).readAll()
+            withContext(Dispatchers.IO) {
+                LogcatReader(this@LogcatActivity, file).use { it.readAll() }
+            }
         } catch (e: Exception) {
             return showInvalid()
         }
@@ -66,10 +71,15 @@ class LogcatActivity : BaseActivity<LogcatDesign>() {
                     finish()
                 }
                 LogcatDesign.Request.Export -> {
-                    val output = startActivityForResult(
-                        ActivityResultContracts.CreateDocument("text/plain"),
-                        file.fileName
-                    )
+                    val output = try {
+                        startActivityForResult(
+                            ActivityResultContracts.CreateDocument("text/plain"),
+                            file.fileName
+                        )
+                    } catch (e: Exception) {
+                        design.showExceptionToast(e)
+                        null
+                    }
 
                     if (output != null) {
                         try {
@@ -95,7 +105,12 @@ class LogcatActivity : BaseActivity<LogcatDesign>() {
 
         startForegroundServiceCompat(LogcatService::class.intent)
 
-        val logcat = bindLogcatService()
+        val logcat = try {
+            bindLogcatService()
+        } catch (e: Exception) {
+            design.showExceptionToast(e)
+            return finish()
+        }
         val ticker = ticker(500)
 
         var initial = true
@@ -129,32 +144,52 @@ class LogcatActivity : BaseActivity<LogcatDesign>() {
     }
 
     override fun onDestroy() {
-        conn?.apply(this::unbindService)
+        conn?.let {
+            conn = null
+            unbindServiceSilent(it)
+        }
 
         super.onDestroy()
     }
 
     private suspend fun bindLogcatService(): LogcatService {
-        return suspendCoroutine { ctx ->
-            bindService(LogcatService::class.intent, object : ServiceConnection {
+        return suspendCancellableCoroutine { ctx ->
+            val serviceConn = object : ServiceConnection {
                 override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                    val srv = service!!.queryLocalInterface("") as LogcatService
-
-                    ctx.resume(srv)
-
-                    conn = this
+                    val srv = service?.queryLocalInterface("") as? LogcatService ?: return
+                    if (ctx.isActive) {
+                        ctx.resume(srv)
+                    }
                 }
 
                 override fun onServiceDisconnected(name: ComponentName?) {
                     conn = null
                 }
-            }, Context.BIND_AUTO_CREATE)
+            }
+            conn = serviceConn
+            ctx.invokeOnCancellation {
+                if (conn === serviceConn) {
+                    conn = null
+                    unbindServiceSilent(serviceConn)
+                }
+            }
+            if (!bindService(LogcatService::class.intent, serviceConn, Context.BIND_AUTO_CREATE)) {
+                if (conn === serviceConn) {
+                    conn = null
+                }
+                unbindServiceSilent(serviceConn)
+                if (ctx.isActive) {
+                    ctx.resumeWithException(IOException("Unable to bind LogcatService"))
+                }
+            }
         }
     }
 
     @Suppress("BlockingMethodInNonBlockingContext")
     private suspend fun writeLogTo(messages: List<LogMessage>, file: LogFile, uri: Uri) {
-        LogcatFilter(OutputStreamWriter(contentResolver.openOutputStream(uri)), this).use {
+        val stream = contentResolver.openOutputStream(uri)
+            ?: throw IOException("Unable to open output stream for $uri")
+        LogcatFilter(OutputStreamWriter(stream), this).use {
             withContext(Dispatchers.Main) {
                 withModelProgressBar {
                     configure {
@@ -165,10 +200,13 @@ class LogcatActivity : BaseActivity<LogcatDesign>() {
                     withContext(Dispatchers.IO) {
                         it.writeHeader(file.date)
 
+                        val step = (messages.size / 50).coerceAtLeast(1)
                         messages.forEachIndexed { idx, msg ->
-                            configure {
-                                isIndeterminate = false
-                                progress = idx
+                            if (idx % step == 0 || idx == messages.lastIndex) {
+                                configure {
+                                    isIndeterminate = false
+                                    progress = idx + 1
+                                }
                             }
 
                             it.writeMessage(msg)

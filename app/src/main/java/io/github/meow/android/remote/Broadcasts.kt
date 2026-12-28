@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import io.github.meow.android.common.compat.registerReceiverCompat
 import io.github.meow.android.common.constants.Intents
+import io.github.meow.android.common.constants.Permissions
 import io.github.meow.android.common.log.Log
 
 class Broadcasts(private val context: Application) {
@@ -98,6 +99,7 @@ class Broadcasts(private val context: Application) {
                     addAction(Intents.ACTION_PROFILE_CHANGED)
                     addAction(Intents.ACTION_PROFILE_LOADED)
                 },
+                permission = Permissions.RECEIVE_SELF_BROADCASTS,
                 exported = false
             )
             registered = true

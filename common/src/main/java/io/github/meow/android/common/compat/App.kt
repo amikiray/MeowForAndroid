@@ -25,7 +25,7 @@ fun Drawable.foreground(): Drawable {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
         this is AdaptiveIconDrawable && this.background == null
     ) {
-        return this.foreground
+        return this.foreground ?: this
     }
     return this
 }

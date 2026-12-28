@@ -35,15 +35,26 @@ class LogcatDesign(
         }
     }
 
+    @Suppress("NotifyDataSetChanged")
     suspend fun patchMessages(messages: List<LogMessage>, removed: Int, appended: Int) {
         withContext(Dispatchers.Main) {
+            val oldSize = adapter.messages.size
+            val newSize = messages.size
             adapter.messages = messages
 
-            adapter.notifyItemRangeInserted(adapter.messages.size, appended)
-            adapter.notifyItemRangeRemoved(0, removed)
+            if (oldSize == 0 || removed >= oldSize || oldSize - removed + appended != newSize) {
+                adapter.notifyDataSetChanged()
+            } else {
+                if (removed > 0) {
+                    adapter.notifyItemRangeRemoved(0, removed)
+                }
+                if (appended > 0) {
+                    adapter.notifyItemRangeInserted(oldSize - removed, appended)
+                }
+            }
 
-            if (streaming && binding.recyclerList.isTop) {
-                binding.recyclerList.scrollToPosition(messages.size - 1)
+            if (streaming && binding.recyclerList.isTop && newSize > 0) {
+                binding.recyclerList.scrollToPosition(newSize - 1)
             }
         }
     }

@@ -21,7 +21,9 @@ object Remote {
         val intent = AppCrashedActivity::class.intent
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-        Global.application.startActivity(intent)
+        runCatching {
+            Global.application.startActivity(intent)
+        }
     }
 
     private val visible = Channel<Boolean>(Channel.CONFLATED)

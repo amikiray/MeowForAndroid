@@ -71,7 +71,9 @@ class OverrideSettingsDesign(
                 binding.mainList.applyLinearAdapter(context, adapter)
 
                 binding.resetView.setOnClickListener {
-                    ctx.resume("")
+                    if (ctx.isActive) {
+                        ctx.resume("")
+                    }
 
                     dialog.dismiss()
                 }
@@ -81,7 +83,9 @@ class OverrideSettingsDesign(
                 }
 
                 binding.okView.setOnClickListener {
-                    ctx.resume(adapter.selectedPackageName)
+                    if (ctx.isActive) {
+                        ctx.resume(adapter.selectedPackageName)
+                    }
 
                     dialog.dismiss()
                 }
@@ -89,6 +93,10 @@ class OverrideSettingsDesign(
                 dialog.setOnDismissListener {
                     if (!ctx.isCompleted)
                         ctx.resume(initial)
+                }
+
+                ctx.invokeOnCancellation {
+                    dialog.dismiss()
                 }
 
                 dialog.show()
@@ -128,22 +136,6 @@ class OverrideSettingsDesign(
                 value = configuration::socksPort,
                 adapter = NullableTextAdapter.Port,
                 title = R.string.socks_port,
-                placeholder = R.string.dont_modify,
-                empty = R.string.disabled,
-            )
-
-            editableText(
-                value = configuration::redirectPort,
-                adapter = NullableTextAdapter.Port,
-                title = R.string.redirect_port,
-                placeholder = R.string.dont_modify,
-                empty = R.string.disabled,
-            )
-
-            editableText(
-                value = configuration::tproxyPort,
-                adapter = NullableTextAdapter.Port,
-                title = R.string.tproxy_port,
                 placeholder = R.string.dont_modify,
                 empty = R.string.disabled,
             )
@@ -300,15 +292,6 @@ class OverrideSettingsDesign(
                     }
                 }
             }
-
-            editableText(
-                value = configuration.dns::listen,
-                adapter = NullableTextAdapter.String,
-                title = R.string.listen,
-                placeholder = R.string.dont_modify,
-                empty = R.string.disabled,
-                configure = dnsDependencies::add,
-            )
 
             selectableList(
                 value = configuration.app::appendSystemDns,

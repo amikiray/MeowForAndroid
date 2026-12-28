@@ -15,6 +15,12 @@ object Content {
             throw UnsupportedOperationException("Unsupported scheme ${uri.scheme}")
         }
 
+        val pkg = Global.application.packageName
+        val authority = uri.authority?.lowercase()
+        if (authority == null || authority == pkg.lowercase() || authority.startsWith("${pkg.lowercase()}.")) {
+            throw SecurityException("Access to internal content provider '$authority' is denied")
+        }
+
         return Global.application.contentResolver.openFileDescriptor(uri, "r")?.detachFd()
             ?: throw FileNotFoundException("$uri not found")
     }

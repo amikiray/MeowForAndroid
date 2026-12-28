@@ -35,13 +35,13 @@ internal suspend fun migrationFromLegacy(context: Context) {
                     2, 3, 4 -> migrationFromLegacy234(context, db, v)
                 }
             }
+
+        context.deleteDatabase("clash-config")
+
+        Log.i("Legacy database migrated")
     } catch (e: Exception) {
-        Log.w("Migration legacy database: $e", e)
+        Log.w("Migration legacy database failed (keeping legacy DB): $e", e)
     }
-
-    context.deleteDatabase("clash-config")
-
-    Log.i("Legacy database migrated")
 }
 
 private suspend fun migrationFromLegacy234(
@@ -88,9 +88,9 @@ private suspend fun migrationFromLegacy234(
 
             val pending = Pending(
                 uuid = generateProfileUUID(),
-                name = cursor.getString(name),
+                name = cursor.getString(name).orEmpty().ifBlank { "Profile $idValue" },
                 type = newType,
-                source = if (newType != Profile.Type.File) cursor.getString(uri) else "",
+                source = if (newType != Profile.Type.File) cursor.getString(uri).orEmpty() else "",
                 interval = if (version == 2) intervalValue * 1000 else intervalValue,
             )
 
@@ -145,7 +145,7 @@ private suspend fun migrationFromLegacy1(context: Context, legacy: SQLiteDatabas
             return
 
         do {
-            val legacyToken = cursor.getString(token)
+            val legacyToken = cursor.getString(token) ?: continue
 
             val newType = when {
                 legacyToken.startsWith("file|") -> Profile.Type.File
@@ -161,7 +161,7 @@ private suspend fun migrationFromLegacy1(context: Context, legacy: SQLiteDatabas
 
             val pending = Pending(
                 uuid = generateProfileUUID(),
-                name = cursor.getString(name),
+                name = cursor.getString(name).orEmpty().ifBlank { "Profile" },
                 type = newType,
                 source = source,
                 interval = 0,
@@ -176,15 +176,16 @@ private suspend fun migrationFromLegacy1(context: Context, legacy: SQLiteDatabas
                 resolve("providers").mkdir()
             }
 
-            val legacyFile = File(cursor.getString(file))
+            val legacyFilePath = cursor.getString(file)
+            val legacyFile = legacyFilePath?.let(::File)
 
-            if (newType == Profile.Type.File) {
+            if (newType == Profile.Type.File && legacyFile != null) {
                 if (legacyFile.isFile) {
                     legacyFile.copyTo(base.resolve("config.yaml"), overwrite = true)
                 }
             }
 
-            legacyFile.delete()
+            legacyFile?.delete()
 
             PendingDao().insert(pending)
 

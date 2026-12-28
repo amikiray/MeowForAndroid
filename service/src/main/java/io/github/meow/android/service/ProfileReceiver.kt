@@ -13,10 +13,12 @@ import io.github.meow.android.common.constants.Intents
 import io.github.meow.android.common.log.Log
 import io.github.meow.android.common.util.componentName
 import io.github.meow.android.common.util.setUUID
+import io.github.meow.android.common.util.uuid
 import io.github.meow.android.service.data.Imported
 import io.github.meow.android.service.data.ImportedDao
 import io.github.meow.android.service.model.Profile
 import io.github.meow.android.service.util.importedDir
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -27,16 +29,22 @@ class ProfileReceiver : BroadcastReceiver() {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED -> {
-                Global.launch {
-                    reset()
+                val pendingResult = goAsync()
+                Global.launch(Dispatchers.IO) {
+                    try {
+                        reset()
 
-                    val service = Intent(Intents.ACTION_PROFILE_SCHEDULE_UPDATES)
-                        .setComponent(ProfileWorker::class.componentName)
+                        val service = Intent(Intents.ACTION_PROFILE_SCHEDULE_UPDATES)
+                            .setComponent(ProfileWorker::class.componentName)
 
-                    runCatching {
-                        context.startForegroundServiceCompat(service)
-                    }.onFailure {
-                        Log.w("Schedule profile updates skipped in background: $it")
+                        runCatching {
+                            context.startForegroundServiceCompat(service)
+                        }.onFailure {
+                            Log.w("Schedule profile updates FGS blocked; rescheduling inline: $it")
+                            runCatching { rescheduleAll(context) }
+                        }
+                    } finally {
+                        pendingResult.finish()
                     }
                 }
             }
@@ -45,8 +53,19 @@ class ProfileReceiver : BroadcastReceiver() {
 
                 runCatching {
                     context.startForegroundServiceCompat(redirect)
-                }.onFailure {
-                    Log.w("Profile update service skipped in background: $it")
+                }.onFailure { err ->
+                    Log.w("Profile update service skipped in background: $err")
+                    val uuid = intent.uuid ?: return
+                    val pendingResult = goAsync()
+                    Global.launch(Dispatchers.IO) {
+                        try {
+                            ImportedDao().queryByUUID(uuid)?.let {
+                                scheduleRetry(context, it)
+                            }
+                        } finally {
+                            pendingResult.finish()
+                        }
+                    }
                 }
             }
         }
@@ -93,19 +112,32 @@ class ProfileReceiver : BroadcastReceiver() {
                 return
 
             val current = System.currentTimeMillis()
-            val last = context.importedDir
+            val configFile = context.importedDir
                 .resolve(imported.uuid.toString())
                 .resolve("config.yaml")
-                .lastModified()
+            val last = configFile.lastModified()
 
-            // file not existed
-            if (last < 0)
+            // File does not exist (`File.lastModified()` returns 0L).
+            if (!configFile.exists() || last <= 0L)
                 return
 
             val interval = (imported.interval - (current - last)).coerceAtLeast(0)
 
             context.getSystemService<AlarmManager>()
                 ?.set(AlarmManager.RTC, current + interval, intent)
+        }
+
+        fun scheduleRetry(context: Context, imported: Imported) {
+            val intent = pendingIntentOf(context, imported)
+
+            context.getSystemService<AlarmManager>()?.cancel(intent)
+
+            if (imported.interval < TimeUnit.MINUTES.toMillis(15))
+                return
+
+            val backoff = imported.interval.coerceAtMost(TimeUnit.MINUTES.toMillis(15))
+            context.getSystemService<AlarmManager>()
+                ?.set(AlarmManager.RTC, System.currentTimeMillis() + backoff, intent)
         }
 
         private suspend fun reset() = lock.withLock {

@@ -50,10 +50,14 @@ class ClashManager(private val context: Context) : IClashManager,
         return Clash.patchSelector(group, name).also {
             val current = store.activeProfile ?: return@also
 
-            if (it) {
-                SelectionDao().setSelected(Selection(current, group, name))
-            } else {
-                SelectionDao().removeSelected(current, group)
+            runCatching {
+                if (it) {
+                    SelectionDao().setSelected(Selection(current, group, name))
+                } else {
+                    SelectionDao().removeSelected(current, group)
+                }
+            }.onFailure { e ->
+                Log.w("Persist selection ($group -> $name) skipped: ${e.message}")
             }
         }
     }
@@ -66,6 +70,8 @@ class ClashManager(private val context: Context) : IClashManager,
 
     override fun clearOverride(slot: Clash.OverrideSlot) {
         Clash.clearOverride(slot)
+
+        context.sendOverrideChanged()
     }
 
     override suspend fun healthCheck(group: String) {
@@ -83,6 +89,7 @@ class ClashManager(private val context: Context) : IClashManager,
 
                 Clash.forceGc()
             }
+            logReceiver = null
 
             if (observer != null) {
                 logReceiver = Clash.subscribeLogcat().also { c ->
