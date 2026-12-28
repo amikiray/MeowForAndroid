@@ -6,7 +6,7 @@
 
 use crate::logging::{emit_app_log, LogLevel};
 use crate::state;
-use meow_common::{AuthConfig, SnifferConfig};
+use meow_common::AuthConfig;
 use meow_config::{ListenerConfig, ListenerSpec};
 use meow_listener::{MixedListener, SnifferRuntime};
 use meow_tunnel::Tunnel;
@@ -51,19 +51,32 @@ pub fn start(listen_at: &str) -> Option<String> {
                 tokio::select! {
                     _ = task_cancel.cancelled() => break,
                     res = listener.accept() => {
-                        let Ok((stream, peer)) = res else {
-                            break;
+                        let (stream, peer) = match res {
+                            Ok(accepted) => accepted,
+                            Err(e) => {
+                                // Never kill the Android VpnService system HTTP proxy on a
+                                // transient accept error (e.g. EMFILE / ECONNABORTED).
+                                emit_app_log(
+                                    LogLevel::Warning,
+                                    format!("[APP] Local HTTP proxy accept error: {e}"),
+                                );
+                                tokio::select! {
+                                    _ = task_cancel.cancelled() => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                                }
+                            }
                         };
                         let Some(tunnel) = state::current_tunnel() else {
                             drop(stream);
                             continue;
                         };
+                        let sniffer = state::current_sniffer();
                         tokio::spawn(async move {
                             meow_listener::http_proxy::handle_http(
                                 &tunnel,
                                 stream,
                                 peer,
-                                None,
+                                sniffer.as_deref(),
                                 None,
                                 "android-http",
                                 in_port,
@@ -96,10 +109,23 @@ pub fn start(listen_at: &str) -> Option<String> {
 }
 
 pub fn stop() {
-    if let Some(handle) = HTTP_SERVER.lock().take() {
-        handle.cancel.cancel();
+    let Some(mut handle) = HTTP_SERVER.lock().take() else {
+        return;
+    };
+    handle.cancel.cancel();
+    if tokio::runtime::Handle::try_current().is_ok() {
         handle.task.abort();
+        return;
     }
+    state::runtime().block_on(async move {
+        if tokio::time::timeout(Duration::from_millis(500), &mut handle.task)
+            .await
+            .is_err()
+        {
+            handle.task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(200), handle.task).await;
+        }
+    });
 }
 
 /// Stop all active config-driven (`port`/`socks-port`/`mixed-port`) listeners and
@@ -117,12 +143,11 @@ pub async fn start_config_listeners(
     tunnel: &Tunnel,
     listeners: &ListenerConfig,
     auth: &Arc<AuthConfig>,
-    sniffer_cfg: &SnifferConfig,
+    sniffer: &Arc<SnifferRuntime>,
 ) {
     let mut guard = CONFIG_LISTENERS.lock().await;
     stop_locked(&mut guard).await;
 
-    let sniffer = Arc::new(SnifferRuntime::new(sniffer_cfg.clone()));
     let cancel = CancellationToken::new();
     let mut tasks = Vec::new();
 
@@ -162,7 +187,7 @@ pub async fn start_config_listeners(
         };
         let bound = socket.local_addr().unwrap_or(addr);
         let listener = MixedListener::new(tunnel.clone(), bound, nl.name.clone())
-            .with_sniffer(Arc::clone(&sniffer))
+            .with_sniffer(Arc::clone(sniffer))
             .with_auth(Arc::clone(auth))
             .with_lan_acl_slot(Arc::clone(&listeners.lan_acl_slot))
             .with_client_acl(nl.client_acl.clone())
@@ -226,7 +251,8 @@ mod tests {
         let tunnel = Tunnel::new_with_slot(Arc::clone(&cfg.dns.resolver_slot));
 
         assert_eq!(cfg.listeners.named.len(), 1);
-        start_config_listeners(&tunnel, &cfg.listeners, &cfg.auth, &cfg.sniffer).await;
+        let sniffer = Arc::new(SnifferRuntime::new(cfg.sniffer));
+        start_config_listeners(&tunnel, &cfg.listeners, &cfg.auth, &sniffer).await;
         // Port must be actively bound by the mixed listener.
         assert!(
             TcpListener::bind(("127.0.0.1", port)).await.is_err(),
@@ -234,7 +260,7 @@ mod tests {
         );
 
         // Reloading on the exact same port must cleanly release and rebind without EADDRINUSE.
-        start_config_listeners(&tunnel, &cfg.listeners, &cfg.auth, &cfg.sniffer).await;
+        start_config_listeners(&tunnel, &cfg.listeners, &cfg.auth, &sniffer).await;
         assert!(
             TcpListener::bind(("127.0.0.1", port)).await.is_err(),
             "port {port} should remain held after reload"

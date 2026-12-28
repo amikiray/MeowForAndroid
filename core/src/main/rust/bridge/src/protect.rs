@@ -182,8 +182,8 @@ pub fn fetch_callback_complete(cb: GlobalRef, error: Option<&str>) {
     drop(cb);
 }
 
-/// Deliver a JSON log event to `LogcatInterface.received(String)`.
-/// Returns `false` if the receiver threw an exception (e.g. closed channel).
+/// Deliver a JSON log event to `LogcatInterface.received(String): Boolean`.
+/// Returns `false` if the receiver closed its channel or threw an exception.
 pub fn logcat_deliver(cb: &GlobalRef, payload_json: &str) -> bool {
     let Some(vm) = java_vm() else {
         return false;
@@ -196,14 +196,14 @@ pub fn logcat_deliver(cb: &GlobalRef, payload_json: &str) -> bool {
         let call = env.call_method(
             cb,
             "received",
-            "(Ljava/lang/String;)V",
+            "(Ljava/lang/String;)Z",
             &[JValue::Object(&jstr)],
         );
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
             return Ok(false);
         }
-        Ok(call.is_ok())
+        Ok(call.and_then(|v| v.z()).unwrap_or(false))
     });
     res.unwrap_or(false)
 }
@@ -234,14 +234,17 @@ pub fn open_content_fd(url: &str) -> Result<i32, String> {
                     .ok()
                     .and_then(|exc| {
                         let _ = env.exception_clear();
-                        env.call_method(exc, "getMessage", "()Ljava/lang/String;", &[])
+                        let res = env
+                            .call_method(exc, "getMessage", "()Ljava/lang/String;", &[])
                             .ok()
                             .and_then(|v| v.l().ok())
                             .filter(|o| !o.is_null())
                             .and_then(|o| {
                                 let s = JString::from(o);
                                 env.get_string(&s).ok().map(String::from)
-                            })
+                            });
+                        clear_pending_exception(env);
+                        res
                     })
                     .unwrap_or_else(|| "unknown Content.open exception".to_string());
                 return Ok(Err(msg));

@@ -224,13 +224,18 @@ object Clash {
         )
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun subscribeLogcat(): ReceiveChannel<LogMessage> {
         return Channel<LogMessage>(32).apply {
-            Bridge.nativeSubscribeLogcat(object : LogcatInterface {
-                override fun received(jsonPayload: String) {
-                    trySend(Json.decodeFromString(LogMessage.serializer(), jsonPayload))
+            val subscriptionId = Bridge.nativeSubscribeLogcat(object : LogcatInterface {
+                override fun received(jsonPayload: String): Boolean {
+                    val msg = Json.decodeFromString(LogMessage.serializer(), jsonPayload)
+                    return !trySend(msg).isClosed
                 }
             })
+            invokeOnClose {
+                Bridge.nativeUnsubscribeLogcat(subscriptionId)
+            }
         }
     }
 }

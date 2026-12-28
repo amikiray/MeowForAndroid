@@ -11,7 +11,7 @@ mod state;
 mod tun2socks;
 
 use crate::config_mgr::OverrideSlot;
-use crate::logging::{emit_app_log, LogLevel};
+use crate::logging::{emit_app_log, emit_app_log_unfiltered, LogLevel};
 use jni::objects::{JByteArray, JObject, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6};
 use jni::{JNIEnv, JavaVM};
@@ -19,6 +19,7 @@ use std::ffi::c_void;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "android")]
 #[global_allocator]
@@ -105,7 +106,7 @@ fn new_jstring(env: &JNIEnv, s: &str) -> jstring {
 #[no_mangle]
 pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
     std::panic::set_hook(Box::new(|info| {
-        emit_app_log(LogLevel::Error, format!("[APP] PANIC: {info}"));
+        emit_app_log_unfiltered(LogLevel::Error, format!("[APP] PANIC: {info}"));
     }));
 
     logging::init_logging();
@@ -151,7 +152,8 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeInit
         format!("[APP] Meow core initialized (home={home_str}, version={version}, sdk={sdk_version})"),
     );
 
-    if let Err(e) = state::runtime().block_on(config_mgr::load_default()) {
+    let gen = state::next_engine_generation();
+    if let Err(e) = state::runtime().block_on(config_mgr::load_default(gen)) {
         emit_app_log(
             LogLevel::Warning,
             format!("[APP] Initial default config load failed: {e}"),
@@ -164,6 +166,10 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeRese
     _env: JNIEnv,
     _thiz: JObject,
 ) {
+    let gen = state::next_engine_generation();
+    if let Some(cancel) = state::current_health_cancel() {
+        cancel.cancel();
+    }
     if let Some(tunnel) = state::current_tunnel() {
         tunnel.statistics().close_all_connections();
         tunnel.close_all_udp_sessions();
@@ -176,7 +182,7 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeRese
         state::global().traffic.lock().reset(0, 0);
     }
 
-    if let Err(e) = state::runtime().block_on(config_mgr::load_default()) {
+    if let Err(e) = state::runtime().block_on(config_mgr::load_default(gen)) {
         emit_app_log(LogLevel::Warning, format!("[APP] Reset load_default failed: {e}"));
     }
 }
@@ -309,6 +315,9 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeStar
 ) {
     let gateway_str = get_string(&mut env, &gateway);
     let dns_str = get_string(&mut env, &dns);
+    // Stop any prior TUN session BEFORE installing the new callback so an old
+    // session exiting cannot invoke `onTunStopped` on the new session's callback.
+    tun2socks::stop();
     if let Err(e) = protect::install_tun_callback(&env, &cb) {
         if fd >= 0 {
             unsafe {
@@ -467,9 +476,10 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeLoad
     let Ok(deferred) = env.new_global_ref(completable) else {
         return;
     };
+    let gen = state::next_engine_generation();
     state::runtime().spawn(async move {
         let profile_dir = PathBuf::from(&path_str);
-        match config_mgr::load_profile(&profile_dir).await {
+        match config_mgr::load_profile(&profile_dir, gen).await {
             Ok(()) => protect::complete_deferred(deferred, None),
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -548,7 +558,9 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeInst
     data: JByteArray,
 ) {
     if data.is_null() {
-        let _ = config_mgr::install_sideload_geoip(None);
+        if let Err(e) = config_mgr::install_sideload_geoip(None) {
+            protect::throw_clash_exception(&mut env, &format!("{e:#}"));
+        }
         return;
     }
     let Ok(bytes) = env.convert_byte_array(data) else {
@@ -573,14 +585,23 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeSubs
     env: JNIEnv,
     _thiz: JObject,
     callback: JObject,
-) {
+) -> jlong {
     let Ok(cb_ref) = env.new_global_ref(callback) else {
-        return;
+        return 0;
     };
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let sub_id = state::register_logcat_cancel(cancel);
+
     let mut rx = logging::subscribe();
     state::runtime().spawn(async move {
         loop {
-            match rx.recv().await {
+            let recv = tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => break,
+                r = rx.recv() => r,
+            };
+            match recv {
                 Ok(event) => {
                     let Ok(json) = serde_json::to_string(&event) else {
                         continue;
@@ -599,4 +620,16 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeSubs
         LogLevel::Info,
         format!("[APP] Logcat level: {}", logging::current_log_level_str()),
     );
+    sub_id as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeUnsubscribeLogcat(
+    _env: JNIEnv,
+    _thiz: JObject,
+    sub_id: jlong,
+) {
+    if sub_id > 0 {
+        state::cancel_logcat_if_matches(sub_id as u64);
+    }
 }

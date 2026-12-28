@@ -105,6 +105,14 @@ fn sender() -> &'static broadcast::Sender<LogEvent> {
 }
 
 pub fn emit_app_log(level: LogLevel, message: impl Into<String>) {
+    let min = current_log_level();
+    if min == LogLevel::Silent || level < min {
+        return;
+    }
+    emit_app_log_unfiltered(level, message);
+}
+
+pub fn emit_app_log_unfiltered(level: LogLevel, message: impl Into<String>) {
     let msg = message.into();
     android_log(level, &msg);
     let event = LogEvent {
@@ -213,17 +221,22 @@ impl Visit for MessageVisitor {
 struct BridgeLogLayer;
 
 impl<S: Subscriber> Layer<S> for BridgeLogLayer {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+        let min = current_log_level();
+        min != LogLevel::Silent && LogLevel::from_tracing(metadata.level()) >= min
+    }
+
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let min = current_log_level();
         let severity = LogLevel::from_tracing(event.metadata().level());
+        if min == LogLevel::Silent || severity < min {
+            return;
+        }
+
         let mut visitor = MessageVisitor::new();
         event.record(&mut visitor);
         let payload = visitor.finish();
         if payload.is_empty() {
-            return;
-        }
-
-        let min = current_log_level();
-        if severity < min && !payload.starts_with("[APP]") {
             return;
         }
 
@@ -233,5 +246,30 @@ impl<S: Subscriber> Layer<S> for BridgeLogLayer {
             message: payload,
             time: now_millis(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_app_log_respects_min_level_and_silent() {
+        let prev = current_log_level();
+        let mut rx = subscribe();
+
+        set_log_level(LogLevel::Warning);
+        emit_app_log(LogLevel::Info, "[APP] filtered info");
+        assert!(rx.try_recv().is_err());
+
+        emit_app_log(LogLevel::Warning, "[APP] visible warning");
+        let ev = rx.try_recv().expect("warning should pass");
+        assert_eq!(ev.level, "warning");
+
+        set_log_level(LogLevel::Silent);
+        emit_app_log(LogLevel::Error, "[APP] filtered under silent");
+        assert!(rx.try_recv().is_err());
+
+        set_log_level(prev);
     }
 }

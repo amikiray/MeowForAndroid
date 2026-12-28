@@ -10,9 +10,9 @@ use crate::logging::{emit_app_log, LogLevel};
 use crate::protect;
 use crate::state;
 use futures::{SinkExt, StreamExt};
-use meow_common::{ConnType, Metadata, Network, ProxyConn};
-use meow_dns::DnsServer;
-use meow_tunnel::udp::UdpSession;
+use meow_common::{AdapterType, ConnType, Metadata, Network, ProxyConn, ProxyPacketConn};
+use meow_dns::{DnsServer, HostsOverride};
+use meow_proxy::group::{prime_udp_selection_shape, UdpSelectionLease};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io;
@@ -20,29 +20,49 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::raw::c_void;
 use std::os::unix::io::RawFd;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
 const TUN_MTU: u16 = 9000;
 const TUN_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const FLOW_ABORT_TIMEOUT: Duration = Duration::from_millis(500);
 const CORE_TEARDOWN_WAIT: Duration = Duration::from_secs(5);
+const EGRESS_QUEUE_CAP: usize = 512;
+const EGRESS_WRITE_WAIT: Duration = Duration::from_millis(200);
 const DNS_BURST_CAP: usize = 256;
 const DNS_TASK_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-const UDP_REPLY_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_UDP_FLOWS: usize = 512;
+const UDP_FLOW_QUEUE: usize = 64;
 
 type UdpMsg = (Vec<u8>, SocketAddr, SocketAddr);
-type NatKey = (SocketAddr, SocketAddr);
-type ReplyReaders = Arc<Mutex<HashMap<NatKey, Arc<UdpSession>>>>;
+type FlowKey = (SocketAddr, SocketAddr);
 type FlowTasks = Arc<Mutex<Vec<JoinHandle<()>>>>;
+
+struct UdpFlowEntry {
+    tx: mpsc::Sender<Vec<u8>>,
+    last_activity: Arc<AtomicU64>,
+}
+
+fn activity_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+struct PacketConnCloseGuard(Arc<dyn ProxyPacketConn>);
+
+impl Drop for PacketConnCloseGuard {
+    fn drop(&mut self) {
+        let _ = self.0.close();
+    }
+}
 
 struct TunSession {
     stop_flag: Arc<AtomicBool>,
@@ -264,11 +284,21 @@ async fn run_tun(
         (stack, tcp_listener, udp_socket, done_rx)
     };
 
+    // Register one AsyncFd with both READABLE and WRITABLE interests so reader
+    // and writer tasks share epoll readiness cleanly without spinning/dropping on EAGAIN.
+    // SAFETY: `fd` stays open until `tun_reader_guard` and `tun_writer_guard` finish.
+    let tun_fd = Arc::new(
+        unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE | Interest::WRITABLE) }
+            .map_err(|e| {
+                warn!("tun: AsyncFd register failed: {e}");
+                io::Error::other(e.to_string())
+            })?,
+    );
+
     let (udp_write, mut udp_read) = udp_socket.split();
     let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<UdpMsg>(512);
-    let reply_readers: ReplyReaders = Arc::new(Mutex::new(HashMap::new()));
     let (stack_ingress_tx, mut stack_ingress_rx) = mpsc::channel::<Vec<u8>>(512);
-    let (egress_tx, mut egress_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (egress_tx, mut egress_rx) = mpsc::channel::<Vec<u8>>(EGRESS_QUEUE_CAP);
     let dns_sem = Arc::new(Semaphore::new(DNS_BURST_CAP));
     let flow_tasks: FlowTasks = Arc::new(Mutex::new(Vec::new()));
     let _flow_guard = FlowTasksGuard(Arc::clone(&flow_tasks));
@@ -276,12 +306,14 @@ async fn run_tun(
 
     let egress_tx_lwip = egress_tx.clone();
     let udp_reply_tx_lwip = udp_reply_tx.clone();
-    let reply_readers_lwip = Arc::clone(&reply_readers);
     let flow_tasks_lwip = Arc::clone(&flow_tasks);
     let flow_tasks_dns = Arc::clone(&flow_tasks);
     let stop_notify_lwip = Arc::clone(&stop_notify);
 
     let mut lwip_guard = AbortOnDrop::new(tokio::spawn(async move {
+        let mut udp_flows: HashMap<FlowKey, UdpFlowEntry> = HashMap::new();
+        let mut udp_tasks: JoinSet<FlowKey> = JoinSet::new();
+
         loop {
             tokio::select! {
                 pkt = stack_ingress_rx.recv() => {
@@ -298,7 +330,7 @@ async fn run_tun(
                 pkt = stack.next() => {
                     match pkt {
                         Some(Ok(frame)) => {
-                            let _ = egress_tx_lwip.send(frame);
+                            let _ = egress_tx_lwip.try_send(frame);
                         }
                         Some(Err(e)) => {
                             debug!("tun stack recv error: {e}");
@@ -337,16 +369,62 @@ async fn run_tun(
                             if is_loopback(dst.ip()) {
                                 continue;
                             }
+                            let key = (src, dst);
+                            if let Some(entry) = udp_flows.get(&key) {
+                                if !entry.tx.is_closed() {
+                                    entry.last_activity.store(activity_ms(), Ordering::Relaxed);
+                                    let _ = entry.tx.try_send(payload);
+                                    continue;
+                                }
+                                udp_flows.remove(&key);
+                            }
+
+                            // Reclaim finished flow tasks and enforce MAX_UDP_FLOWS via LRU.
+                            while let Some(res) = udp_tasks.try_join_next() {
+                                if let Ok(done_key) = res {
+                                    if udp_flows
+                                        .get(&done_key)
+                                        .is_some_and(|e| e.tx.is_closed())
+                                    {
+                                        udp_flows.remove(&done_key);
+                                    }
+                                }
+                            }
+                            if udp_flows.len() >= MAX_UDP_FLOWS {
+                                udp_flows.retain(|_, e| !e.tx.is_closed());
+                            }
+                            if udp_flows.len() >= MAX_UDP_FLOWS {
+                                if let Some(victim) = udp_flows
+                                    .iter()
+                                    .min_by_key(|(_, e)| e.last_activity.load(Ordering::Relaxed))
+                                    .map(|(k, _)| *k)
+                                {
+                                    udp_flows.remove(&victim);
+                                }
+                            }
+
+                            let (tx, rx) = mpsc::channel(UDP_FLOW_QUEUE);
+                            let _ = tx.try_send(payload);
+                            let last_activity = Arc::new(AtomicU64::new(activity_ms()));
                             let local_origin = local_tun.is_local_origin(src.ip());
-                            let reply_tx = udp_reply_tx_lwip.clone();
-                            let readers = Arc::clone(&reply_readers_lwip);
-                            let tasks = Arc::clone(&flow_tasks_lwip);
-                            let handle = tokio::spawn(dispatch_udp(
-                                payload, src, dst, local_origin, reply_tx, readers, tasks,
+                            udp_tasks.spawn(run_udp_flow(
+                                src,
+                                dst,
+                                local_origin,
+                                rx,
+                                udp_reply_tx_lwip.clone(),
+                                Arc::clone(&last_activity),
                             ));
-                            track_flow_task(&flow_tasks_lwip, handle);
+                            udp_flows.insert(key, UdpFlowEntry { tx, last_activity });
                         }
                         None => break,
+                    }
+                }
+                Some(res) = udp_tasks.join_next(), if !udp_tasks.is_empty() => {
+                    if let Ok(done_key) = res {
+                        if udp_flows.get(&done_key).is_some_and(|e| e.tx.is_closed()) {
+                            udp_flows.remove(&done_key);
+                        }
                     }
                 }
                 msg = udp_reply_rx.recv() => {
@@ -367,61 +445,83 @@ async fn run_tun(
                 }
             }
         }
+        drop(udp_flows);
+        udp_tasks.shutdown().await;
         // Wake the TUN reader immediately if the lwIP driver exited unexpectedly.
         stop_notify_lwip.notify_waiters();
     }));
 
     let stop_notify_writer = Arc::clone(&stop_notify);
+    let stop_flag_writer = Arc::clone(&stop_flag);
     let fatal_write_err_writer = Arc::clone(&fatal_write_err);
+    let tun_fd_writer = Arc::clone(&tun_fd);
     let mut tun_writer_guard = AbortOnDrop::new(tokio::spawn(async move {
         while let Some(pkt) = egress_rx.recv().await {
-            let mut retries = 0u32;
-            loop {
-                let written = unsafe { libc::write(fd, pkt.as_ptr() as *const c_void, pkt.len()) };
-                if written >= 0 {
-                    break;
-                }
-                let err = io::Error::last_os_error();
-                let errno = err.raw_os_error().unwrap_or(0);
-                if (errno == libc::EAGAIN || errno == libc::EWOULDBLOCK || errno == libc::EINTR)
-                    && retries < 3
-                {
-                    retries += 1;
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                if errno == libc::ENOBUFS || errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
-                    break;
-                }
-                // Fatal fd error (EBADF / ENODEV / EIO): system VPN interface was revoked.
-                warn!("tun: fatal write error errno={errno}; shutting down TUN");
-                *fatal_write_err_writer.lock() = Some(err);
-                stop_notify_writer.notify_waiters();
+            if stop_flag_writer.load(Ordering::SeqCst) {
                 return;
+            }
+            let write_fut = async {
+                loop {
+                    let mut guard = tun_fd_writer.writable().await?;
+                    match guard.try_io(|_| {
+                        let written = unsafe {
+                            libc::write(fd, pkt.as_ptr() as *const c_void, pkt.len())
+                        };
+                        if written >= 0 {
+                            Ok(())
+                        } else {
+                            let err = io::Error::last_os_error();
+                            if err.raw_os_error() == Some(libc::ENOBUFS) {
+                                Err(io::Error::from(io::ErrorKind::WouldBlock))
+                            } else {
+                                Err(err)
+                            }
+                        }
+                    }) {
+                        Ok(Ok(())) => return Ok(()),
+                        Ok(Err(e)) if e.raw_os_error() == Some(libc::EINTR) => continue,
+                        Ok(Err(e)) => return Err(e),
+                        Err(_would_block) => continue,
+                    }
+                }
+            };
+            let wait_res = tokio::select! {
+                biased;
+                _ = stop_notify_writer.notified() => return,
+                r = tokio::time::timeout(EGRESS_WRITE_WAIT, write_fut) => r,
+            };
+            match wait_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    // Fatal fd error (EBADF / ENODEV / EIO): system VPN interface was revoked.
+                    warn!(
+                        "tun: fatal write error errno={}; shutting down TUN",
+                        err.raw_os_error().unwrap_or(0)
+                    );
+                    *fatal_write_err_writer.lock() = Some(err);
+                    stop_notify_writer.notify_waiters();
+                    return;
+                }
+                Err(_) => {
+                    // Still congested after epoll writable wait: drop single packet.
+                }
             }
         }
     }));
 
+    let tun_fd_reader = Arc::clone(&tun_fd);
     let mut tun_reader_guard = AbortOnDrop::new(tokio::spawn(async move {
         let stopped = stop_notify.notified();
         tokio::pin!(stopped);
         if stop_flag.load(Ordering::SeqCst) {
             return Ok(());
         }
-        // SAFETY: `fd` remains valid until `tun_reader_handle` and `tun_writer_handle` finish.
-        let tun = match unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) } {
-            Ok(tun) => tun,
-            Err(e) => {
-                warn!("tun: AsyncFd register failed: {e}");
-                return Err(io::Error::other(e.to_string()));
-            }
-        };
         let mut read_buf = vec![0u8; 65535];
 
         loop {
             let mut ready = tokio::select! {
                 _ = &mut stopped => return Ok(()),
-                ready = tun.readable() => match ready {
+                ready = tun_fd_reader.readable() => match ready {
                     Ok(ready) => ready,
                     Err(e) => {
                         warn!("tun: poll readable error: {e}");
@@ -478,7 +578,7 @@ async fn run_tun(
                                     return;
                                 };
                                 if let Some(reply_pkt) = build_udp_reply(&request, &reply_payload) {
-                                    let _ = egress.send(reply_pkt);
+                                    let _ = egress.try_send(reply_pkt);
                                 }
                             };
                             let _ = tokio::time::timeout(DNS_TASK_TIMEOUT, work).await;
@@ -539,7 +639,9 @@ fn is_loopback(ip: IpAddr) -> bool {
 
 fn track_flow_task(flow_tasks: &FlowTasks, handle: JoinHandle<()>) {
     let mut tasks = flow_tasks.lock();
-    tasks.retain(|t| !t.is_finished());
+    if tasks.len() >= 32 {
+        tasks.retain(|t| !t.is_finished());
+    }
     tasks.push(handle);
 }
 
@@ -664,19 +766,28 @@ impl AsyncWrite for NetstackConn {
 
 impl ProxyConn for NetstackConn {}
 
-async fn dispatch_udp(
-    payload: Vec<u8>,
+/// Per-flow UDP actor keyed by `(src, original_dst)`.
+/// Preserves FIFO datagram order, avoids per-packet task spawning and repeated
+/// DNS/UID lookups, respects `hosts:` overrides and domain-capable proxies via
+/// `resolve_proxy_lazy` + `dial_udp_with_literal_retry_routed`, and tears down
+/// promptly on idle timeout, controller close, or `Tunnel::close_all_udp_sessions`.
+async fn run_udp_flow(
     src: SocketAddr,
     dst: SocketAddr,
     local_origin: bool,
+    mut rx: mpsc::Receiver<Vec<u8>>,
     reply_tx: mpsc::Sender<UdpMsg>,
-    reply_readers: ReplyReaders,
-    flow_tasks: FlowTasks,
-) {
+    last_activity: Arc<AtomicU64>,
+) -> FlowKey {
+    let key = (src, dst);
     let Some(tunnel) = state::current_tunnel() else {
-        return;
+        return key;
     };
     let inner = tunnel.inner();
+    let mut flush = inner.udp_flush_watch();
+    if flush.is_flushed() {
+        return key;
+    }
 
     let mut metadata = Metadata {
         network: Network::Udp,
@@ -689,92 +800,161 @@ async fn dispatch_udp(
         ..Default::default()
     };
 
+    let owner = tokio::select! {
+        biased;
+        () = flush.flushed() => return key,
+        o = protect::lookup_owner(protect::IPPROTO_UDP, src, dst) => o,
+    };
+    if let Some((uid, pkg)) = owner {
+        metadata.uid = Some(uid);
+        if let Some(pkg) = pkg {
+            metadata.process = pkg.into();
+        }
+    }
+
     if matches!(
         inner.pre_handle_metadata(&mut metadata),
         meow_tunnel::PreHandleVerdict::Drop
     ) {
-        return;
+        return key;
     }
-    inner.pre_resolve(&mut metadata).await;
-    if metadata.dst_ip.is_none() && !metadata.host.is_empty() {
-        metadata.dst_ip = inner.resolver().resolve_ip_real(&metadata.host).await;
-    }
-    let Some(resolved_ip) = metadata.dst_ip else {
-        return;
-    };
-    let key = (src, SocketAddr::new(resolved_ip, metadata.dst_port));
 
-    if !inner.nat_table.contains_key(&key) {
-        if let Some((uid, pkg)) = protect::lookup_owner(protect::IPPROTO_UDP, src, dst).await {
-            metadata.uid = Some(uid);
-            if let Some(pkg) = pkg {
-                metadata.process = pkg.into();
+    let hosts_override = if metadata.domain_udp_target().is_some() {
+        let resolver = inner.resolver();
+        let ov = tokio::select! {
+            biased;
+            () = flush.flushed() => return key,
+            res = resolver.resolve_hosts_override(&metadata.host) => res,
+        };
+        match ov {
+            HostsOverride::None => false,
+            HostsOverride::Resolved(ip) => {
+                metadata.dst_ip = Some(ip);
+                true
+            }
+            HostsOverride::NoEnabledAddress => return key,
+        }
+    } else {
+        false
+    };
+
+    let target = tokio::select! {
+        biased;
+        () = flush.flushed() => return key,
+        t = inner.resolve_proxy_lazy(&mut metadata) => t,
+    };
+    let Some(target) = target else {
+        return key;
+    };
+
+    let proxy = &target.adapter;
+    let dialed = tokio::select! {
+        biased;
+        () = flush.flushed() => return key,
+        res = async {
+            if hosts_override && metadata.dst_ip.is_some() {
+                let mut lease = UdpSelectionLease::default();
+                lease
+                    .dial(async {
+                        prime_udp_selection_shape(proxy.as_ref(), &metadata).await;
+                        inner.dial_udp_hosts_override(&target, &mut metadata).await
+                    })
+                    .await
+            } else {
+                inner
+                    .dial_udp_with_literal_retry_routed(
+                        proxy.as_ref(),
+                        &mut metadata,
+                        &target.rule_name,
+                        &target.rule_payload,
+                    )
+                    .await
+            }
+        } => res,
+    };
+
+    let Ok(conn) = dialed else {
+        return key;
+    };
+    let dst_addr = if proxy.adapter_type() == AdapterType::Dns {
+        metadata.dns_udp_dst(Some(dst))
+    } else {
+        SocketAddr::new(
+            metadata.dst_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            metadata.dst_port,
+        )
+    };
+    // Release route-table snapshot before entering steady-state relay.
+    drop(target);
+    if flush.is_flushed() {
+        let _ = conn.close();
+        return key;
+    }
+
+    let conn: Arc<dyn ProxyPacketConn> = Arc::from(conn);
+    let _close_guard = PacketConnCloseGuard(Arc::clone(&conn));
+
+    let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(UDP_FLOW_QUEUE);
+    let mut reply_task: JoinSet<()> = JoinSet::new();
+    reply_task.spawn({
+        let conn = Arc::clone(&conn);
+        async move {
+            let mut buf = vec![0u8; 65535];
+            while let Ok((n, _from)) = conn.read_packet(&mut buf).await {
+                if up_tx.send(buf[..n].to_vec()).await.is_err() {
+                    break;
+                }
             }
         }
-    }
+    });
 
-    meow_tunnel::udp::handle_udp(inner, &payload, src, metadata).await;
+    let idle_dur = meow_tunnel::udp::DEFAULT_UDP_IDLE;
+    let idle = tokio::time::sleep_until(tokio::time::Instant::now() + idle_dur);
+    tokio::pin!(idle);
+    let mut closed = conn.controller_closed();
 
-    let Some(session) = inner.nat_table.get(&key).map(|r| Arc::clone(r.value())) else {
-        return;
-    };
-    {
-        let mut readers = reply_readers.lock();
-        if readers
-            .get(&key)
-            .is_some_and(|served| Arc::ptr_eq(served, &session))
-        {
-            return;
-        }
-        readers.insert(key, Arc::clone(&session));
-    }
-
-    let tunnel_inner = Arc::clone(inner);
-    let reply_handle = tokio::spawn(async move {
-        let relay = async {
-            let mut buf = vec![0u8; 65535];
-            while let Ok((n, _from)) = session.conn.read_packet(&mut buf).await {
-                session.touch();
-                match reply_tx.try_send((buf[..n].to_vec(), dst, src)) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        // Drop only this congested datagram rather than tearing down
-                        // the whole NAT session during QUIC/gaming bursts.
-                        continue;
+    loop {
+        tokio::select! {
+            () = &mut closed => break,
+            () = &mut idle => break,
+            () = flush.flushed() => break,
+            queued = rx.recv() => {
+                let Some(payload) = queued else {
+                    break;
+                };
+                let write_res = tokio::select! {
+                    () = &mut closed => break,
+                    () = &mut idle => break,
+                    () = flush.flushed() => break,
+                    r = conn.write_packet(&payload, &dst_addr) => r,
+                };
+                if write_res.is_err() {
+                    break;
+                }
+                last_activity.store(activity_ms(), Ordering::Relaxed);
+                idle.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+            }
+            reply = up_rx.recv() => {
+                // `up_tx` is owned exclusively by `reply_task`, so `None` cleanly
+                // signals reader exit AFTER draining every buffered reply packet.
+                let Some(data) = reply else {
+                    break;
+                };
+                match reply_tx.try_send((data, dst, src)) {
+                    Ok(()) => {
+                        last_activity.store(activity_ms(), Ordering::Relaxed);
+                        idle.as_mut().reset(tokio::time::Instant::now() + idle_dur);
                     }
+                    Err(mpsc::error::TrySendError::Full(_)) => continue,
                     Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
             }
-        };
-        tokio::pin!(relay);
-        let mut check = tokio::time::interval(UDP_REPLY_CHECK_INTERVAL);
-        check.tick().await;
-        loop {
-            tokio::select! {
-                () = &mut relay => break,
-                _ = check.tick() => {
-                    let live = tunnel_inner
-                        .nat_table
-                        .get(&key)
-                        .is_some_and(|s| Arc::ptr_eq(s.value(), &session));
-                    if !live || session.idle_for() >= meow_tunnel::udp::DEFAULT_UDP_IDLE {
-                        break;
-                    }
-                }
-            }
         }
-        tunnel_inner
-            .nat_table
-            .remove_if(&key, |_, s| Arc::ptr_eq(s, &session));
-        let mut readers = reply_readers.lock();
-        if readers
-            .get(&key)
-            .is_some_and(|served| Arc::ptr_eq(served, &session))
-        {
-            readers.remove(&key);
-        }
-    });
-    track_flow_task(&flow_tasks, reply_handle);
+    }
+
+    let _ = conn.close();
+    reply_task.shutdown().await;
+    key
 }
 
 // ---------------------------------------------------------------------------
