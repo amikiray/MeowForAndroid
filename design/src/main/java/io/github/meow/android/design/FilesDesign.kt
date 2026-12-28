@@ -7,7 +7,7 @@ import io.github.meow.android.design.adapter.FileAdapter
 import io.github.meow.android.design.databinding.DesignFilesBinding
 import io.github.meow.android.design.databinding.DialogFilesMenuBinding
 import io.github.meow.android.design.dialog.AppBottomSheetDialog
-import io.github.meow.android.design.dialog.requestModelTextInput
+import io.github.meow.android.design.dialog.requestModelTextInputOrNull
 import io.github.meow.android.design.model.File
 import io.github.meow.android.design.util.*
 import kotlinx.coroutines.Dispatchers
@@ -49,8 +49,8 @@ class FilesDesign(context: Context) : Design<FilesDesign.Request>(context) {
         adapter.updateElapsed()
     }
 
-    suspend fun requestFileName(name: String): String {
-        return context.requestModelTextInput(
+    suspend fun requestFileName(name: String): String? {
+        return context.requestModelTextInputOrNull(
             initial = name,
             title = context.getText(R.string.file_name),
             hint = context.getText(R.string.file_name),

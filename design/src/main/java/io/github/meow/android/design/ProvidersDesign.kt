@@ -53,10 +53,12 @@ class ProvidersDesign(
     }
 
     fun requestUpdateAll() {
-        adapter.states.filter { !it.updating }.forEachIndexed { index, state ->
-            state.updating = true
+        adapter.states.forEachIndexed { index, state ->
+            if (!state.updating) {
+                state.updating = true
 
-            requests.trySend(Request.Update(index, state.provider))
+                requests.trySend(Request.Update(index, state.provider))
+            }
         }
     }
 }

@@ -2,13 +2,9 @@
 
 package io.github.meow.android
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import io.github.meow.android.common.util.grantPermissions
 import io.github.meow.android.common.util.ticker
 import io.github.meow.android.common.util.uuid
@@ -16,7 +12,7 @@ import io.github.meow.android.design.FilesDesign
 import io.github.meow.android.design.util.showExceptionToast
 import io.github.meow.android.remote.FilesClient
 import io.github.meow.android.service.model.Profile
-import io.github.meow.android.util.fileName
+import io.github.meow.android.util.resolveFileName
 import io.github.meow.android.util.withProfile
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.selects.select
@@ -33,7 +29,7 @@ class FilesActivity : BaseActivity<FilesDesign>() {
         val client = FilesClient(this)
         val stack = Stack<String>()
 
-        design.configurationEditable = profile.type != Profile.Type.Url
+        design.configurationEditable = profile.type == Profile.Type.File
         design.fetch(client, stack, root)
 
         setContentDesign(design)
@@ -78,27 +74,11 @@ class FilesActivity : BaseActivity<FilesDesign>() {
                             is FilesDesign.Request.RenameFile -> {
                                 val newName = design.requestFileName(it.file.name)
 
-                                client.renameDocument(it.file.id, newName)
+                                if (newName != null && newName != it.file.name) {
+                                    client.renameDocument(it.file.id, newName)
+                                }
                             }
                             is FilesDesign.Request.ImportFile -> {
-                                if (Build.VERSION.SDK_INT >= 23) {
-                                    val hasPermission = ContextCompat.checkSelfPermission(
-                                        this@FilesActivity,
-                                        Manifest.permission.READ_EXTERNAL_STORAGE
-                                    ) == PackageManager.PERMISSION_GRANTED
-
-                                    if (!hasPermission) {
-                                        val granted = startActivityForResult(
-                                            ActivityResultContracts.RequestPermission(),
-                                            Manifest.permission.READ_EXTERNAL_STORAGE,
-                                        )
-
-                                        if (!granted) {
-                                            return@onReceive
-                                        }
-                                    }
-                                }
-
                                 val uri: Uri? = startActivityForResult(
                                     ActivityResultContracts.GetContent(),
                                     "*/*"
@@ -106,9 +86,13 @@ class FilesActivity : BaseActivity<FilesDesign>() {
 
                                 if (uri != null) {
                                     if (it.file == null) {
-                                        val name = design.requestFileName(uri.fileName ?: "File")
+                                        val parentDir = stack.lastOrNull() ?: return@onReceive
+                                        val initialName = uri.resolveFileName(this@FilesActivity) ?: "File"
+                                        val name = design.requestFileName(initialName)
 
-                                        client.importDocument(stack.last(), uri, name)
+                                        if (name != null) {
+                                            client.importDocument(parentDir, uri, name)
+                                        }
                                     } else {
                                         client.copyDocument(it.file!!.id, uri)
                                     }

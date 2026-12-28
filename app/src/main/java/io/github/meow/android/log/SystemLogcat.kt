@@ -13,8 +13,11 @@ object SystemLogcat {
     )
 
     fun dumpCrash(): String {
+        var process: Process? = null
         return try {
-            val process = Runtime.getRuntime().exec(command)
+            process = ProcessBuilder(command.toList())
+                .redirectErrorStream(true)
+                .start()
 
             val result = process.inputStream.use { stream ->
                 stream.reader().readLines()
@@ -27,6 +30,8 @@ object SystemLogcat {
             result.trim()
         } catch (e: Exception) {
             ""
+        } finally {
+            process?.destroy()
         }
     }
 }

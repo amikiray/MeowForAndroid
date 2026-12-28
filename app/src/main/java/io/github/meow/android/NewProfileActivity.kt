@@ -83,7 +83,9 @@ class NewProfileActivity : BaseActivity<NewProfileDesign>() {
             null
         )
 
-        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).setData(data))
+        runCatching {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).setData(data))
+        }
     }
 
     private suspend fun launchProperties(uuid: UUID) {
@@ -97,10 +99,12 @@ class NewProfileActivity : BaseActivity<NewProfileDesign>() {
     }
 
     private suspend fun ProfileProvider.External.get(): Pair<Uri, String?>? {
-        val result = startActivityForResult(
-            ActivityResultContracts.StartActivityForResult(),
-            intent
-        )
+        val result = runCatching {
+            startActivityForResult(
+                ActivityResultContracts.StartActivityForResult(),
+                intent
+            )
+        }.getOrNull() ?: return null
 
         if (result.resultCode != RESULT_OK)
             return null

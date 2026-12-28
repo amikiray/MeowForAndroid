@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.os.IBinder
+import android.os.SystemClock
 import io.github.meow.android.common.log.Log
 import io.github.meow.android.common.util.intent
 import io.github.meow.android.service.RemoteService
@@ -26,21 +27,43 @@ class Service(private val context: Application, val crashed: () -> Unit) {
         override fun onServiceDisconnected(name: ComponentName?) {
             remote.set(null)
 
-            if (System.currentTimeMillis() - lastCrashed < TOGGLE_CRASHED_INTERVAL) {
+            val now = SystemClock.elapsedRealtime()
+            if (lastCrashed >= 0 && now - lastCrashed < TOGGLE_CRASHED_INTERVAL) {
                 unbind()
 
                 crashed()
             }
 
-            lastCrashed = System.currentTimeMillis()
+            lastCrashed = now
 
             Log.w("RemoteManager crashed")
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            Log.w("RemoteManager binding died; rebinding")
+            unbind()
+            bind()
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            Log.w("RemoteManager returned null binding")
+            unbind()
+            crashed()
         }
     }
 
     fun bind() {
         try {
-            context.bindService(RemoteService::class.intent, connection, Context.BIND_AUTO_CREATE)
+            val ok = context.bindService(
+                RemoteService::class.intent,
+                connection,
+                Context.BIND_AUTO_CREATE
+            )
+            if (!ok) {
+                Log.w("bindService(RemoteService) returned false")
+                unbind()
+                crashed()
+            }
         } catch (e: Exception) {
             unbind()
 

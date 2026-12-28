@@ -20,7 +20,6 @@ class LogcatCache {
                 array.removeFromStart(1)
 
                 removed++
-                appended--
             }
 
             array.addLast(msg)
@@ -35,14 +34,24 @@ class LogcatCache {
                 return@withLock null
             }
 
-            Snapshot(
-                List(array.size()) { array[it] },
-                removed,
-                if (full) array.size() + appended else appended
-            ).also {
-                removed = 0
-                appended = 0
+            val size = array.size()
+            val snap = if (full) {
+                Snapshot(
+                    List(size) { array[it] },
+                    0,
+                    size
+                )
+            } else {
+                Snapshot(
+                    List(size) { array[it] },
+                    removed,
+                    appended
+                )
             }
+
+            removed = 0
+            appended = 0
+            snap
         }
     }
 

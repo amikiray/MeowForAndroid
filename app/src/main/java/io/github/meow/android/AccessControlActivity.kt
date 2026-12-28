@@ -39,16 +39,22 @@ class AccessControlActivity : BaseActivity<AccessControlDesign>() {
         while (isActive) {
             select<Unit> {
                 events.onReceive {
-
+                    if (it == Event.ActivityStop) {
+                        val snapshot = selected.toSet()
+                        withContext(Dispatchers.IO) {
+                            service.accessControlPackages = snapshot
+                        }
+                    }
                 }
                 design.requests.onReceive {
                     when (it) {
                         AccessControlDesign.Request.ReloadApps -> {
-                            design.patchApps(loadApps(selected))
+                            design.patchApps(loadApps(selected.toSet()))
                         }
                         AccessControlDesign.Request.SelectAll -> {
+                            val appsSnapshot = design.apps.toList()
                             val all = withContext(Dispatchers.Default) {
-                                design.apps.map(AppInfo::packageName)
+                                appsSnapshot.map(AppInfo::packageName)
                             }
 
                             selected.clear()
@@ -62,8 +68,10 @@ class AccessControlActivity : BaseActivity<AccessControlDesign>() {
                             design.rebindAll()
                         }
                         AccessControlDesign.Request.SelectInvert -> {
+                            val appsSnapshot = design.apps.toList()
+                            val selectedSnapshot = selected.toSet()
                             val all = withContext(Dispatchers.Default) {
-                                design.apps.map(AppInfo::packageName).toSet() - selected
+                                appsSnapshot.map(AppInfo::packageName).toSet() - selectedSnapshot
                             }
 
                             selected.clear()
@@ -76,11 +84,18 @@ class AccessControlActivity : BaseActivity<AccessControlDesign>() {
                             val data = clipboard?.primaryClip
 
                             if (data != null && data.itemCount > 0) {
-                                val packages = data.getItemAt(0).text.split("\n").toSet()
-                                val all = design.apps.map(AppInfo::packageName).intersect(packages)
+                                val text = data.getItemAt(0).coerceToText(this@AccessControlActivity)
+                                    ?.toString()
+                                if (!text.isNullOrBlank()) {
+                                    val packages = text.lines()
+                                        .map(String::trim)
+                                        .filter(String::isNotEmpty)
+                                        .toSet()
+                                    val all = design.apps.map(AppInfo::packageName).intersect(packages)
 
-                                selected.clear()
-                                selected.addAll(all)
+                                    selected.clear()
+                                    selected.addAll(all)
+                                }
                             }
 
                             design.rebindAll()

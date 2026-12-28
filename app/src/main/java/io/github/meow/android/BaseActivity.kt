@@ -10,6 +10,7 @@ import io.github.meow.android.common.compat.isAllowForceDarkCompat
 import io.github.meow.android.common.compat.isLightNavigationBarCompat
 import io.github.meow.android.common.compat.isLightStatusBarsCompat
 import io.github.meow.android.common.compat.isSystemBarsTranslucentCompat
+import io.github.meow.android.common.log.Log
 import io.github.meow.android.core.bridge.ClashException
 import io.github.meow.android.design.Design
 import io.github.meow.android.design.model.DarkMode
@@ -77,10 +78,17 @@ abstract class BaseActivity<D : Design<*>> :
         val requestKey = nextRequestKey.getAndIncrement().toString()
 
         ActivityResultLifecycle().use { lifecycle, start ->
-            suspendCoroutine { c ->
-                activityResultRegistry.register(requestKey, lifecycle, contracts) {
-                    c.resumeWith(Result.success(it))
-                }.apply { start() }.launch(input)
+            suspendCancellableCoroutine { c ->
+                val launcher = activityResultRegistry.register(requestKey, lifecycle, contracts) {
+                    if (c.isActive) {
+                        c.resume(it)
+                    }
+                }
+                c.invokeOnCancellation {
+                    launcher.unregister()
+                }
+                start()
+                launcher.launch(input)
             }
         }
     }
@@ -144,7 +152,14 @@ abstract class BaseActivity<D : Design<*>> :
 
         launch {
             try {
-                defer()
+                // Bound defer() so a dead/unbound RemoteService never hangs Activity teardown.
+                withTimeoutOrNull(2_000L) {
+                    defer()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("Activity defer failed during finish: $e", e)
             } finally {
                 withContext(NonCancellable) {
                     super.finish()

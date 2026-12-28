@@ -73,31 +73,27 @@ class TileService : TileService() {
                 StartClashResult.BackgroundStartBlocked -> {
                     // Android silently rejects startForegroundService() (returning null)
                     // when background execution is restricted. Route through the translucent
-                    // activity so the start runs from a foreground context.
+                    // activity so the start runs from a foreground context; let onServiceStarted()
+                    // confirm the active state so cancellation never wedges the tile.
                     Log.w("Background service start blocked from tile; falling back to VpnRequestActivity")
-                    startVpnRequest(markStarting = true)
+                    startVpnRequest()
                 }
             }
         } catch (e: IllegalStateException) {
             // On Android 12+, ForegroundServiceStartNotAllowedException (an IllegalStateException
             // subclass) can be thrown from a restricted tile context.
             Log.w("Start VPN from tile rejected ($e); falling back to VpnRequestActivity", e)
-            startVpnRequest(markStarting = true)
+            startVpnRequest()
         } catch (e: Exception) {
             showStartError("Start VPN from tile", e)
         }
     }
 
-    private fun startVpnRequest(markStarting: Boolean = false) {
+    private fun startVpnRequest() {
         // A TileService cannot receive the result of the system VPN confirmation dialog.
         // Route through a transparent activity whenever Android requires VPN consent again
         // (for example after the VPN authorization was revoked or taken over by another app).
         val launch = {
-            if (markStarting) {
-                transitionTo(State.Starting)
-                updateTile()
-            }
-
             try {
                 val intent = VpnRequestActivity::class.intent
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)

@@ -13,7 +13,12 @@ private class SliceParcelableListBpBinder(val list: List<Parcelable>, val flags:
                 val offset = data.readInt()
                 val chunk = data.readInt()
 
-                val end = (offset + chunk).coerceAtMost(list.size)
+                if (offset < 0 || chunk <= 0 || offset >= list.size) {
+                    reply.writeInt(0)
+                    return true
+                }
+
+                val end = (offset.toLong() + chunk.toLong()).coerceAtMost(list.size.toLong()).toInt()
 
                 reply.writeInt(end - offset)
 
@@ -25,7 +30,7 @@ private class SliceParcelableListBpBinder(val list: List<Parcelable>, val flags:
             }
         }
 
-        return super.onTransact(code, data, reply, flags)
+        return super.onTransact(code, data, reply, tFlags)
     }
 
     companion object {
@@ -42,7 +47,7 @@ fun <T : Parcelable> List<T>.writeToParcelSlice(parcel: Parcel, flags: Int) {
 
 fun <T : Parcelable> Parcelable.Creator<T>.createListFromParcelSlice(
     parcel: Parcel,
-    flags: Int,
+    @Suppress("UNUSED_PARAMETER") flags: Int,
     chunk: Int,
 ): List<T> {
     val total = parcel.readInt()
@@ -63,7 +68,7 @@ fun <T : Parcelable> Parcelable.Creator<T>.createListFromParcelSlice(
                     SliceParcelableListBpBinder.TRANSACTION_GET_ITEMS,
                     data,
                     reply,
-                    flags
+                    0
                 )
             ) {
                 break

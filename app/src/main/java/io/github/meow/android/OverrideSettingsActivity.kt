@@ -19,9 +19,13 @@ class OverrideSettingsActivity : BaseActivity<OverrideSettingsDesign>() {
         val configuration = withClash { queryOverride(Clash.OverrideSlot.Persist) }
         val service = ServiceStore(this)
 
+        var resetRequested = false
+
         defer {
-            withClash {
-                patchOverride(Clash.OverrideSlot.Persist, configuration)
+            if (!resetRequested) {
+                withClash {
+                    patchOverride(Clash.OverrideSlot.Persist, configuration)
+                }
             }
         }
 
@@ -35,18 +39,23 @@ class OverrideSettingsActivity : BaseActivity<OverrideSettingsDesign>() {
         while (isActive) {
             select<Unit> {
                 events.onReceive {
-
+                    if (it == Event.ActivityStop && !resetRequested) {
+                        withClash {
+                            patchOverride(Clash.OverrideSlot.Persist, configuration)
+                        }
+                    }
                 }
                 design.requests.onReceive {
                     when (it) {
                         OverrideSettingsDesign.Request.ResetOverride -> {
                             if (design.requestResetConfirm()) {
+                                resetRequested = true
                                 defer {
+                                    service.sideloadGeoip = ""
+
                                     withClash {
                                         clearOverride(Clash.OverrideSlot.Persist)
                                     }
-
-                                    service.sideloadGeoip = ""
                                 }
 
                                 finish()
@@ -58,8 +67,16 @@ class OverrideSettingsActivity : BaseActivity<OverrideSettingsDesign>() {
                                 val initial = service.sideloadGeoip
                                 val exist = list.any { info -> info.packageName == initial }
 
-                                service.sideloadGeoip =
-                                    design.requestSelectSideload(if (exist) initial else "", list)
+                                val selected = design.requestSelectSideload(
+                                    if (exist) initial else "",
+                                    list
+                                )
+                                if (selected != initial) {
+                                    service.sideloadGeoip = selected
+                                    withClash {
+                                        patchOverride(Clash.OverrideSlot.Persist, configuration)
+                                    }
+                                }
                             }
                         }
                     }

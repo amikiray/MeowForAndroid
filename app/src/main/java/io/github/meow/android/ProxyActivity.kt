@@ -1,11 +1,14 @@
 package io.github.meow.android
 
+import io.github.meow.android.common.log.Log
 import io.github.meow.android.common.util.intent
 import io.github.meow.android.core.Clash
 import io.github.meow.android.core.model.Proxy
 import io.github.meow.android.design.ProxyDesign
 import io.github.meow.android.design.model.ProxyState
+import io.github.meow.android.design.util.showExceptionToast
 import io.github.meow.android.util.withClash
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
@@ -44,6 +47,8 @@ class ProxyActivity : BaseActivity<ProxyDesign>() {
                                 startActivity(ProxyActivity::class.intent)
 
                                 finish()
+                            } else {
+                                design.requests.trySend(ProxyDesign.Request.ReloadAll)
                             }
                         }
                         else -> Unit
@@ -82,21 +87,32 @@ class ProxyActivity : BaseActivity<ProxyDesign>() {
                             }
                         }
                         is ProxyDesign.Request.Select -> {
-                            withClash {
+                            val patched = withClash {
                                 patchSelector(names[it.index], it.name)
+                            }
 
+                            if (patched) {
                                 states[it.index].now = it.name
+                            } else {
+                                design.requests.trySend(ProxyDesign.Request.Reload(it.index))
                             }
 
                             design.requestRedrawVisible()
                         }
                         is ProxyDesign.Request.UrlTest -> {
                             launch {
-                                withClash {
-                                    healthCheck(names[it.index])
+                                try {
+                                    withClash {
+                                        healthCheck(names[it.index])
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    Log.w("Health check failed for ${names[it.index]}: $e", e)
+                                    design.showExceptionToast(e)
+                                } finally {
+                                    design.requests.trySend(ProxyDesign.Request.Reload(it.index))
                                 }
-
-                                design.requests.send(ProxyDesign.Request.Reload(it.index))
                             }
                         }
                         is ProxyDesign.Request.PatchMode -> {
