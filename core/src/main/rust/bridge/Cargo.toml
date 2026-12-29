@@ -25,34 +25,37 @@ opt-level = 3
 opt-level = 3
 
 [dependencies]
-# meow-rs kernel crates (pinned to main c28233c, post-v0.33.2).
+# meow-rs kernel crates (pinned to main 25e2750, post-v0.34.1).
 # Deliberately excludes meow-api (Axum/web UI), logbook/traffic-ledger (SQLite),
-# and server-side inbound listeners to minimize .so size and RSS on Android.
-meow-common = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99" }
-meow-config = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99", default-features = false, features = [
+# surge-module (QuickJS/MITM), and server-side inbound listeners to minimize .so
+# size and RSS on Android.
+meow-common = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", features = ["tailscale"] }
+meow-config = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", default-features = false, features = [
     "ss", "ss-obfs", "ss-v2ray-plugin", "shadow-tls", "restls", "jls", "gost-plugin",
     "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell",
-    "hysteria2", "anytls", "wireguard", "masque", "trusttunnel", "trusttunnel-h3",
+    "hysteria2", "tuic", "anytls", "wireguard", "tailscale", "masque",
+    "trusttunnel", "trusttunnel-h3",
     "ech-tls-tunnel", "mux", "kcptun",
     "dns-encrypted", "dns-quic",
 ] }
-meow-dns = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99", default-features = false, features = [
-    "dns-server", "encrypted", "doh-h2", "quic-dns",
+meow-dns = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", default-features = false, features = [
+    "dns-server", "encrypted", "doh-h2", "quic-dns", "tailscale",
 ] }
-meow-proxy = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99", default-features = false, features = [
+meow-proxy = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", default-features = false, features = [
     "ss", "ss-obfs", "ss-v2ray-plugin", "shadow-tls", "restls", "jls", "gost-plugin",
     "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell",
-    "hysteria2", "anytls", "wireguard", "masque", "trusttunnel", "trusttunnel-h3",
+    "hysteria2", "tuic", "anytls", "wireguard", "tailscale", "masque",
+    "trusttunnel", "trusttunnel-h3",
     "ech-tls-tunnel", "mux", "kcptun",
     "public-suffix",
 ] }
-meow-rules = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99" }
-meow-tunnel = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99" }
-meow-listener = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99", default-features = false, features = [
+meow-rules = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", features = ["tailscale"] }
+meow-tunnel = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", features = ["tailscale"] }
+meow-listener = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", default-features = false, features = [
     "listener-http", "listener-socks5", "listener-mixed",
 ] }
-meow-anytls = { git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99" }
-lwip = { package = "meow-lwip", git = "https://github.com/meow-rs/meow-rs.git", rev = "c28233ce88b885ecc994a0a9b495ed1ea1732b99", features = ["libc-malloc"] }
+meow-anytls = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca" }
+lwip = { package = "meow-lwip", git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", features = ["libc-malloc"] }
 
 # Async & concurrency
 tokio = { version = "1", features = ["full"] }
