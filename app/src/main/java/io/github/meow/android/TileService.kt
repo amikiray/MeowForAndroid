@@ -34,7 +34,7 @@ class TileService : TileService() {
     private var lastClickAt = 0L
     private var listening = false
     private var observerRegistered = false
-    private val tileIcon by lazy { Icon.createWithResource(this, R.drawable.ic_logo_service) }
+    private val tileIcon by lazy { Icon.createWithResource(this, R.drawable.ic_logo_tile) }
 
     override fun onClick() {
         val now = SystemClock.elapsedRealtime()
