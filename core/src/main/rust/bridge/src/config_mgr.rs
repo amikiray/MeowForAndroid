@@ -587,6 +587,7 @@ pub async fn load_profile(profile_dir: &Path, expected_gen: u64) -> Result<()> {
     let patched = unmarshal_and_patch(profile_dir)?;
     apply_patched_yaml(
         &patched.yaml,
+        Some(profile_dir),
         patched.group_order,
         patched.subtitle_pattern,
         expected_gen,
@@ -595,11 +596,20 @@ pub async fn load_profile(profile_dir: &Path, expected_gen: u64) -> Result<()> {
 }
 
 pub async fn load_default(expected_gen: u64) -> Result<()> {
-    apply_patched_yaml(MINIMAL_DEFAULT_CONFIG, Vec::new(), None, expected_gen).await
+    apply_patched_yaml(MINIMAL_DEFAULT_CONFIG, None, Vec::new(), None, expected_gen).await
+}
+
+async fn parse_and_build_config(
+    yaml: &str,
+    cache_dir: Option<&Path>,
+) -> Result<meow_config::Config> {
+    let raw = meow_config::parse_raw_yaml(yaml)?;
+    meow_config::build_config(raw, cache_dir).await
 }
 
 async fn apply_patched_yaml(
     yaml: &str,
+    cache_dir: Option<&Path>,
     group_order: Vec<String>,
     subtitle_pattern: Option<Regex>,
     expected_gen: u64,
@@ -610,7 +620,7 @@ async fn apply_patched_yaml(
     }
 
     let prev_ua = meow_common::global_ua();
-    let config = match meow_config::load_config_from_str(yaml).await {
+    let config = match parse_and_build_config(yaml, cache_dir).await {
         Ok(cfg) => cfg,
         Err(e) => {
             meow_common::set_global_ua(prev_ua.as_deref());
@@ -618,15 +628,16 @@ async fn apply_patched_yaml(
         }
     };
 
-    // A reset or newer load arrived while `load_config_from_str` was awaiting:
+    // A reset or newer load arrived while `build_config` was awaiting:
     // restore prior global UA and discard this stale generation completely.
     if state::engine_generation() != expected_gen {
         meow_common::set_global_ua(prev_ua.as_deref());
         return Ok(());
     }
 
-    let health_specs = meow_config::extract_health_check_specs(
+    let health_specs = meow_config::extract_health_check_specs_with_default(
         config.raw.proxy_groups.as_deref().unwrap_or(&[]),
+        config.general.health_check_lazy,
     );
     let proxy_providers: Arc<DashMap<String, Arc<meow_config::proxy_provider::ProxyProvider>>> =
         Arc::new(config.proxy_providers.into_iter().collect());
@@ -642,17 +653,22 @@ async fn apply_patched_yaml(
         Arc::clone(&config.dns.resolver_slot),
         config.direct_policy.clone(),
     );
+    tunnel.set_selection_backing(Arc::clone(&config.selection));
+    tunnel.set_tailscale_registry(Arc::clone(meow_common::global_tailscale_registry()));
     tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
-    tunnel.set_dns_outbound_cell(config.provider_dns_cell.clone());
+    tunnel.set_dns_outbound_cell(Arc::clone(&config.provider_dns_cell));
     tunnel.set_mode(config.general.mode);
+    tunnel.set_connection_notes(config.general.connection_notes);
     tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
-    tunnel.update_routing(
+    tunnel.update_routing_with_https(
         config.proxies,
         config.rules,
         config.sub_rules,
         config.dialer_registry,
+        config.https,
     );
 
+    let new_resolver = Arc::clone(&config.dns.resolver);
     let tunnel_for_listeners = tunnel.clone();
     let old_engine = {
         // Hold `engine.write()` while checking `engine_generation`, applying process
@@ -663,6 +679,10 @@ async fn apply_patched_yaml(
             meow_common::set_global_ua(prev_ua.as_deref());
             return Ok(());
         }
+
+        // Claim persistent fake-IP ownership for this committed generation before
+        // retiring the previous resolver (candidate builds stay unclaimed).
+        new_resolver.activate_fake_ip_persistence();
 
         // Preserve Android's Clash-compatible User-Agent when a minimal/default config omits `global-ua`.
         if config
@@ -737,6 +757,38 @@ async fn apply_patched_yaml(
         old.tunnel.reconcile_health_checks(&[]);
         old.tunnel.statistics().close_all_connections();
         old.tunnel.close_all_udp_sessions();
+        old.resolver
+            .retire_replaced_fake_ip(Some(new_resolver.as_ref()));
+    }
+
+    // Commit staged Tailscale nodes into the global registry immediately after
+    // the engine swap, shut down retired nodes, and eagerly start non-`on-demand`
+    // nodes asynchronously.
+    let ts_registry = tunnel_for_listeners.tailscale_registry();
+    let retired_ts = config.tailscale_nodes.commit_into(ts_registry);
+    let eager_ts: Vec<_> = ts_registry
+        .list_summaries()
+        .into_iter()
+        .filter_map(|s| ts_registry.get(&s.name))
+        .filter(|n| !n.is_on_demand())
+        .collect();
+    if !retired_ts.is_empty() || !eager_ts.is_empty() {
+        tokio::spawn(async move {
+            for old in retired_ts {
+                old.shutdown().await;
+            }
+            for node in eager_ts {
+                if let Err(e) = node.start_background().await {
+                    emit_app_log(
+                        LogLevel::Warning,
+                        format!(
+                            "[APP] Tailscale '{}' background startup deferred: {e}",
+                            node.name()
+                        ),
+                    );
+                }
+            }
+        });
     }
 
     // Reconcile config-driven proxy listeners (`port`/`socks-port`/`mixed-port`):
@@ -888,7 +940,7 @@ where
     // cannot race a concurrent `load_profile` / `load_default`.
     let _lifecycle = ENGINE_LIFECYCLE_LOCK.lock().await;
     let prev_ua = meow_common::global_ua();
-    let res = meow_config::load_config_from_str(&patched.yaml).await;
+    let res = parse_and_build_config(&patched.yaml, Some(profile_dir)).await;
     meow_common::set_global_ua(prev_ua.as_deref());
     let _cfg = res?;
     Ok(())
@@ -1203,7 +1255,13 @@ rules:
         .unwrap();
 
         let gen = state::next_engine_generation();
-        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern, gen)
+        apply_patched_yaml(
+            &patched.yaml,
+            None,
+            patched.group_order,
+            patched.subtitle_pattern,
+            gen,
+        )
             .await
             .unwrap();
 
@@ -1270,7 +1328,13 @@ rules:
 "#;
         let patched = patch_yaml_str(yaml, Path::new("/tmp/cfa-v033-test"), "{}", "{}").unwrap();
         let gen = state::next_engine_generation();
-        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern, gen)
+        apply_patched_yaml(
+            &patched.yaml,
+            None,
+            patched.group_order,
+            patched.subtitle_pattern,
+            gen,
+        )
             .await
             .unwrap();
 
@@ -1330,7 +1394,13 @@ rules:
         );
 
         let gen = state::next_engine_generation();
-        apply_patched_yaml(&patched.yaml, patched.group_order, patched.subtitle_pattern, gen)
+        apply_patched_yaml(
+            &patched.yaml,
+            None,
+            patched.group_order,
+            patched.subtitle_pattern,
+            gen,
+        )
             .await
             .unwrap();
         assert_eq!(meow_common::global_ua().as_deref(), Some("CustomUA/1.0"));
@@ -1425,9 +1495,126 @@ rules:
         let _gen2 = state::next_engine_generation();
         // Applying a profile with an outdated generation must be a no-op.
         let yaml = "mode: global\ndns:\n  enable: true\n  nameserver: [223.5.5.5]\nproxies:\n  - name: p\n    type: direct\nrules:\n  - MATCH,DIRECT\n";
-        apply_patched_yaml(yaml, Vec::new(), None, stale_gen)
+        apply_patched_yaml(yaml, None, Vec::new(), None, stale_gen)
             .await
             .unwrap();
         assert_eq!(crate::proxies::query_tunnel_mode_str(), "rule");
+    }
+
+    #[tokio::test]
+    async fn v034_tuic_tailscale_lazy_health_and_file_providers_load_cleanly() {
+        let _engine_guard = state::TEST_ENGINE_LOCK.lock().await;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "meow-android-v034-test-{}",
+            std::process::id()
+        ));
+        let providers_dir = tmp_dir.join("providers");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&providers_dir).unwrap();
+
+        fs::write(
+            providers_dir.join("nodes.yaml"),
+            "proxies:\n  - name: file-ss\n    type: ss\n    server: 198.51.100.41\n    port: 8388\n    cipher: aes-256-gcm\n    password: secret\n",
+        )
+        .unwrap();
+        fs::write(
+            providers_dir.join("domains.yaml"),
+            "payload:\n  - '+.example.org'\n",
+        )
+        .unwrap();
+
+        let yaml = r#"
+mode: rule
+health-check-lazy: false
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+proxies:
+  - name: tuic-node
+    type: tuic
+    server: 198.51.100.40
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    password: secret
+    sni: example.com
+    udp-relay-mode: native
+  - name: ts-node
+    type: tailscale
+    on-demand: true
+proxy-providers:
+  local-nodes:
+    type: file
+    path: ./nodes.yaml
+rule-providers:
+  local-domains:
+    type: file
+    behavior: domain
+    path: ./domains.yaml
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [tuic-node, ts-node]
+    use: [local-nodes]
+  - name: Auto
+    type: url-test
+    proxies: [tuic-node]
+    url: http://198.51.100.40/generate_204
+    interval: 300
+rules:
+  - RULE-SET,local-domains,Proxy
+  - MATCH,Auto
+"#;
+        fs::write(tmp_dir.join("config.yaml"), yaml).unwrap();
+
+        let gen = state::next_engine_generation();
+        load_profile(&tmp_dir, gen).await.unwrap();
+
+        let group = crate::proxies::query_group("Proxy", "Default").expect("Proxy group");
+        let kinds: std::collections::HashMap<&str, &str> = group
+            .proxies
+            .iter()
+            .map(|p| (p.name.as_str(), p.kind))
+            .collect();
+        assert_eq!(kinds.get("tuic-node"), Some(&"Tuic"));
+        assert_eq!(kinds.get("ts-node"), Some(&"Tailscale"));
+        assert_eq!(kinds.get("file-ss"), Some(&"Shadowsocks"));
+
+        let providers = query_providers();
+        assert!(providers
+            .iter()
+            .any(|p| p.name == "local-nodes" && p.vehicle_type == "File" && p.kind == "Proxy" && p.updated_at > 0));
+        assert!(providers
+            .iter()
+            .any(|p| p.name == "local-domains" && p.vehicle_type == "File" && p.kind == "Rule" && p.updated_at > 0));
+
+        // Global `health-check-lazy: false` must propagate to extracted specs.
+        {
+            let guard = state::global().engine.read();
+            let eng = guard.as_ref().expect("active engine");
+            assert!(
+                eng.health_specs
+                    .iter()
+                    .any(|s| s.group_name == "Auto" && !s.lazy),
+                "global health-check-lazy: false must override default lazy=true"
+            );
+            assert!(
+                eng.tunnel.tailscale_registry().get("ts-node").is_some(),
+                "tailscale node must be committed to tunnel registry"
+            );
+        }
+
+        // Loading default config must retire previously committed Tailscale nodes cleanly.
+        let gen2 = state::next_engine_generation();
+        load_default(gen2).await.unwrap();
+        assert!(
+            state::current_tunnel()
+                .expect("default tunnel")
+                .tailscale_registry()
+                .get("ts-node")
+                .is_none(),
+            "load_default must retire previous Tailscale nodes"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
