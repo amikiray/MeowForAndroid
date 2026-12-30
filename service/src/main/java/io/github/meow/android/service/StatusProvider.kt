@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import io.github.meow.android.common.Global
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicLong
 
 class StatusProvider : ContentProvider() {
     interface ServiceStateObserver {
@@ -73,6 +74,9 @@ class StatusProvider : ContentProvider() {
         private const val CLASH_SERVICE_RUNNING_FILE = "service_running.lock"
         private val mainHandler = Handler(Looper.getMainLooper())
         private val observers = CopyOnWriteArraySet<ServiceStateObserver>()
+        private val listeningTileTokens = CopyOnWriteArraySet<Any>()
+        private val tileSyncListeners = CopyOnWriteArraySet<Runnable>()
+        private val tileSyncCounter = AtomicLong(0L)
 
         @Volatile
         var serviceRunning: Boolean = false
@@ -96,6 +100,23 @@ class StatusProvider : ContentProvider() {
         @Volatile
         var currentProfile: String? = null
 
+        val tileSyncGeneration: Long
+            get() = tileSyncCounter.get()
+
+        fun recordTileSync(): Long {
+            val generation = tileSyncCounter.incrementAndGet()
+            tileSyncListeners.forEach { it.run() }
+            return generation
+        }
+
+        fun addTileSyncListener(listener: Runnable) {
+            tileSyncListeners.add(listener)
+        }
+
+        fun removeTileSyncListener(listener: Runnable) {
+            tileSyncListeners.remove(listener)
+        }
+
         fun addObserver(observer: ServiceStateObserver) {
             observers.add(observer)
         }
@@ -104,7 +125,15 @@ class StatusProvider : ContentProvider() {
             observers.remove(observer)
         }
 
-        fun hasObservers(): Boolean = observers.isNotEmpty()
+        fun setTileListening(token: Any, listening: Boolean) {
+            if (listening) {
+                listeningTileTokens.add(token)
+            } else {
+                listeningTileTokens.remove(token)
+            }
+        }
+
+        fun hasListeningObservers(): Boolean = listeningTileTokens.isNotEmpty()
 
         fun notifyStarted() = dispatch { it.onServiceStarted() }
 
