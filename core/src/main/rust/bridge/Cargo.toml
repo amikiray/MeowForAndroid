@@ -25,37 +25,37 @@ opt-level = 3
 opt-level = 3
 
 [dependencies]
-# meow-rs kernel crates (pinned to main 25e2750, post-v0.34.1).
+# meow-rs kernel crates (pinned to main b7e9378, post-v0.34.1).
 # Deliberately excludes meow-api (Axum/web UI), logbook/traffic-ledger (SQLite),
 # surge-module (QuickJS/MITM), and server-side inbound listeners to minimize .so
 # size and RSS on Android.
-meow-common = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", features = ["tailscale"] }
-meow-config = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", default-features = false, features = [
+meow-common = { git = "https://github.com/meow-rs/meow-rs.git", rev = "b7e93780cf57d3b6fa6a3578fad430bb69106f5b", features = ["tailscale"] }
+meow-config = { git = "https://github.com/meow-rs/meow-rs.git", rev = "b7e93780cf57d3b6fa6a3578fad430bb69106f5b", default-features = false, features = [
     "ss", "ss-obfs", "ss-v2ray-plugin", "shadow-tls", "restls", "jls", "gost-plugin",
-    "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell",
+    "trojan", "vless", "vless-vision", "vless-encryption", "xhttp-h3", "vmess", "snell",
     "hysteria2", "tuic", "anytls", "wireguard", "tailscale", "masque",
     "trusttunnel", "trusttunnel-h3",
     "ech-tls-tunnel", "mux", "kcptun",
     "dns-encrypted", "dns-quic",
 ] }
-meow-dns = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", default-features = false, features = [
+meow-dns = { git = "https://github.com/meow-rs/meow-rs.git", rev = "b7e93780cf57d3b6fa6a3578fad430bb69106f5b", default-features = false, features = [
     "dns-server", "encrypted", "doh-h2", "quic-dns", "tailscale",
 ] }
-meow-proxy = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", default-features = false, features = [
+meow-proxy = { git = "https://github.com/meow-rs/meow-rs.git", rev = "b7e93780cf57d3b6fa6a3578fad430bb69106f5b", default-features = false, features = [
     "ss", "ss-obfs", "ss-v2ray-plugin", "shadow-tls", "restls", "jls", "gost-plugin",
-    "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell",
+    "trojan", "vless", "vless-vision", "vless-encryption", "xhttp-h3", "vmess", "snell",
     "hysteria2", "tuic", "anytls", "wireguard", "tailscale", "masque",
     "trusttunnel", "trusttunnel-h3",
     "ech-tls-tunnel", "mux", "kcptun",
     "public-suffix",
 ] }
-meow-rules = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", features = ["tailscale"] }
-meow-tunnel = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", features = ["tailscale"] }
-meow-listener = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", default-features = false, features = [
+meow-rules = { git = "https://github.com/meow-rs/meow-rs.git", rev = "b7e93780cf57d3b6fa6a3578fad430bb69106f5b", features = ["tailscale"] }
+meow-tunnel = { git = "https://github.com/meow-rs/meow-rs.git", rev = "b7e93780cf57d3b6fa6a3578fad430bb69106f5b", features = ["tailscale"] }
+meow-listener = { git = "https://github.com/meow-rs/meow-rs.git", rev = "b7e93780cf57d3b6fa6a3578fad430bb69106f5b", default-features = false, features = [
     "listener-http", "listener-socks5", "listener-mixed",
 ] }
-meow-anytls = { git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca" }
-lwip = { package = "meow-lwip", git = "https://github.com/meow-rs/meow-rs.git", rev = "25e2750a97ce9789e166c081dc78344647113dca", features = ["libc-malloc"] }
+meow-anytls = { git = "https://github.com/meow-rs/meow-rs.git", rev = "b7e93780cf57d3b6fa6a3578fad430bb69106f5b" }
+lwip = { package = "meow-lwip", git = "https://github.com/meow-rs/meow-rs.git", rev = "b7e93780cf57d3b6fa6a3578fad430bb69106f5b", features = ["libc-malloc"] }
 
 # Async & concurrency
 tokio = { version = "1", features = ["full"] }

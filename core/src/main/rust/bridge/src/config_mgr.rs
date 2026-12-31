@@ -1171,6 +1171,7 @@ rules:
 
     #[tokio::test]
     async fn trusttunnel_h2_and_h3_profiles_compile_and_parse() {
+        let _engine_guard = state::TEST_ENGINE_LOCK.lock().await;
         let yaml = r#"
 mode: rule
 dns:
@@ -1206,6 +1207,7 @@ rules:
 
     #[tokio::test]
     async fn minimal_default_config_parses_with_dns_enabled() {
+        let _engine_guard = state::TEST_ENGINE_LOCK.lock().await;
         let cfg = meow_config::load_config_from_str(MINIMAL_DEFAULT_CONFIG)
             .await
             .unwrap();
@@ -1616,5 +1618,72 @@ rules:
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn b7e9378_xhttp_h3_fake_ip_rule_and_mihomo_dns_proxy_tags_load_cleanly() {
+        let _engine_guard = state::TEST_ENGINE_LOCK.lock().await;
+        meow_config::dns_parser::enable_mihomo_proxy_tags();
+
+        let yaml = r#"
+mode: rule
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter-mode: rule
+  fake-ip-filter:
+    - DOMAIN,real.example,real-ip
+    - MATCH,fake-ip
+  default-nameserver: [223.5.5.5]
+  nameserver:
+    - https://1.1.1.1/dns-query#Proxy
+proxies:
+  - name: direct-custom
+    type: direct
+  - name: vless-xhttp-h3
+    type: vless
+    server: 198.51.100.50
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    servername: example.com
+    network: xhttp
+    alpn: [h3]
+    xhttp-opts:
+      path: /xhttp
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [vless-xhttp-h3, direct-custom]
+rules:
+  - MATCH,Proxy
+"#;
+        let patched = patch_yaml_str(yaml, Path::new("/tmp/cfa-b7e9378-test"), "{}", "{}").unwrap();
+        let gen = state::next_engine_generation();
+        apply_patched_yaml(
+            &patched.yaml,
+            None,
+            patched.group_order,
+            patched.subtitle_pattern,
+            gen,
+        )
+        .await
+        .unwrap();
+
+        let group = crate::proxies::query_group("Proxy", "Default").expect("Proxy group");
+        let kinds: std::collections::HashMap<&str, &str> = group
+            .proxies
+            .iter()
+            .map(|p| (p.name.as_str(), p.kind))
+            .collect();
+        assert_eq!(kinds.get("vless-xhttp-h3"), Some(&"Vless"));
+        assert_eq!(kinds.get("direct-custom"), Some(&"Direct"));
+
+        let resolver = state::current_resolver().expect("active resolver");
+        assert!(!resolver.fake_ip_active_for("real.example"));
+        assert!(resolver.fake_ip_active_for("other.example"));
+
+        let gen2 = state::next_engine_generation();
+        load_default(gen2).await.unwrap();
     }
 }
