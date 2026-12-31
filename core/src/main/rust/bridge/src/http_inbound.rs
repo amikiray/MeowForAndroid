@@ -239,6 +239,7 @@ mod tests {
 
     #[tokio::test]
     async fn config_listeners_bind_reload_and_release_port() {
+        let _engine_guard = state::TEST_ENGINE_LOCK.lock().await;
         // Pick an ephemeral free port, release it, then let ConfigListeners bind and rebind it.
         let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = probe.local_addr().unwrap().port();

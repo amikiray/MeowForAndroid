@@ -146,6 +146,9 @@ pub extern "system" fn Java_io_github_meow_android_core_bridge_Bridge_nativeInit
     // Include MeowForAndroid + clash.meta + Clash tokens so subscription servers return
     // Clash/Mihomo YAML rather than V2Ray base64 or rejection pages.
     meow_common::set_global_ua(Some(&state::default_user_agent()));
+    // Imported Android subscriptions commonly use Mihomo `#ProxyGroup` routing tags on
+    // encrypted DNS URLs; unknown fragments remain TLS SNI.
+    meow_config::dns_parser::enable_mihomo_proxy_tags();
 
     emit_app_log(
         LogLevel::Info,
